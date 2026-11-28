@@ -56,11 +56,15 @@ Restock never buys anything and never stores passwords or card numbers. It draft
 
 **On its own:** Restock needs only Payload. It makes its own suppliers list, and drafts orders from a `needs` function you give it. Receiving then moves the order along and keeps its history, but adds stock nowhere, since there's no stock to add to. Run `payload generate:importmap` for the order page.
 
+**Needs:** Payload `^3.80.0`, `@payloadcms/next` `^3.80.0` and React `>=19` as peer dependencies. Kitting (`@extantape/payload-plugin-kitting` `>=0.1.0`) is an optional peer, found through `config.custom.kitting`. No other EXTANT APE plugin is required.
+
 **Works with:**
 - **Kitting:** with Kitting before it in `plugins`, Restock adds its fields to Kitting's suppliers, drafts from Kitting's `restockNeeds`, and receives into Kitting's stock log, lots and alerts. It finds Kitting through `config.custom.kitting`, and the contract is in [docs/contracts/kitting-restock.md](docs/contracts/kitting-restock.md).
-- **Labels** (designed, not built): Labels plans a receiving label for each received order, offered through `config.custom.labels.providers`.
+- **Labels:** Labels 0.1 is out, and a receiving label for each received order is planned for its 0.3, offered through `config.custom.labels.providers`.
 
 Carrier tracking comes from your own code through `tracking.track` and `markDelivered` ([docs/contracts/restock-tracking.md](docs/contracts/restock-tracking.md)), not from another plugin.
+
+**Color Theory:** no direct link. Its order page uses Payload's `--theme-*` colors, so it follows Color Theory's admin colors when its `applyToAdmin` option is on.
 
 **Family:** Restock sits in the Fulfillment family, with Kitting, Sample Kits, Shipping, Scan, Labels, Wizards, Custody and Sequences, though the families are a working draft and Fulfillment is due to be split into different groups.
 
