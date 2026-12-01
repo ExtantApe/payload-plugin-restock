@@ -2,6 +2,138 @@
 
 Each audit maps what Restock promises (README, `docs/decisions.md`) to the tests that prove it.
 
+## 2026-12-01, last: startup with blocks that hold themselves
+
+Suite: 63 tests before, 70 after (`npm test`). The new tests are in `cycles.test.ts`. The four cycle and startup tests fail on the previous commit (88d3873) and pass now.
+
+- **Promises** (CHANGELOG Unreleased, decisions 2026-12-01 last).
+  - Startup finishes when a block holds itself, in its own fields, as a block only the config lists, or through `blockReferences`, and a hook anywhere inside such a block still refuses query answers.
+  - If the start-up warning can't be worked out, one general warning is logged and startup carries on.
+  - Query answers work on a collection with drafts on.
+- **Covered.**
+  - All three shapes through `valuesMayChange`, each with and without a hooked field, plus a pair of blocks that reference each other.
+  - Two different blocks with the same slug are each read, so a hook in the second is found.
+  - Restock's `onInit` over all three shapes names the right collections and logs no general warning.
+  - Restock's `onInit` with a check that throws: the host's `onInit` runs, one general warning is logged without the error text, and nothing is thrown.
+  - With drafts on: a matching draft create, a refused draft create and update (nothing stored), and a publish.
+- **Mutation checks**, each made by hand and put back: the visited check removed (four tests fail); blocks told apart by slug (the same-slug test fails); the `try`/`catch` around the warning removed (the startup test fails).
+- **Gaps skipped (and why).**
+  - **A real startup with a self-holding block:** Payload 3.92 and its MongoDB adapter refuse most of these configs on their own before Restock's start-up work runs (a block that only `config.blocks` lists does start, and was tried once in review), so Restock's `onInit` is called directly with the collections. Postgres and SQLite aren't tested here.
+  - **Drafts more widely** (autosave, versions restore): they go through the same `beforeChange` hooks.
+
+## 2026-12-01, later: plain data, the full field walk and one answer
+
+Suite: 55 tests before, 63 after (`npm test`). Nine new or changed tests fail on the previous commit (bc130ce) and pass now; the read-back test passes on both and is held by a mutation below.
+
+- **Promises** (CHANGELOG Unreleased, README "Access", decisions 2026-12-01 later).
+  - Only the submitted data's own plain values are checked; data that isn't plain JSON refuses a query answer.
+  - A query answer is refused when a field, tab or block at any depth, a block from `blockReferences` or the config, a rich text editor, or a custom field type could change values after the check.
+  - A start-up warning per collection where query answers are always refused, after the host's own `onInit`.
+  - Field names every JavaScript object has can't be used in write queries.
+  - One message for links and order lines a person can't see.
+  - Marking delivered by hand looks only at the named order.
+- **Covered.**
+  - Raw REST request bodies with a `__proto__` key, at the top and nested, are refused with 403 and nothing is written (`write-check.test.ts`).
+  - A table of field, tab, block, `blockReferences`, config block and rich text declarations through `valuesMayChange` and `queryWritesRefused`, including a hooked block used only by reference (live write refused) and unknown field types.
+  - An allowed update is read back and matches what the check saw, which holds the `found.id !== id` guard.
+  - The start-up warning names the collection and runs after the host's `onInit` (counted).
+  - `docToCheck` ignores inherited and special keys; `docFields` drops `constructor`, `toString`, `hasOwnProperty`, `__proto__` and `valueOf`.
+  - `exists`, `not_equals` and `not_in` against a stored object where a string is expected are refused.
+  - Missing and other-site links give the same message and code; an order line whose item is missing, moved to another site or from another supplier gives one message.
+  - The delivered endpoint answers not found for a tracking number on another order.
+- **Mutation checks**, each made by hand on a copy and put back, each failing at least one test: the read-back guard loosened to `!found`; special keys allowed; inherited values read instead of own ones; `blockReferences` ignored; config blocks ignored; field hooks ignored by the walk; unknown types allowed; `docFields` keeping object-member names; the line check dropping the site test; the delivered endpoint not passing `order`; the endpoint answering `wrong-site` again; the link messages split again; the start-up warning removed; the warning skipping the host's `onInit`; a field missing from the checked document no longer failing the match. One was equivalent: dropping the unreadable-value guard in `matchesDoc` changes nothing, because the stored-type check refuses those values first. It stays as a second guard.
+- **Gaps skipped (and why).**
+  - **Postgres and SQLite:** as before, MongoDB only.
+  - **A real Lexical editor:** the walk is tested with a stand-in editor that declares hooks; Lexical isn't a dependency here.
+  - **GraphQL:** an update was tried once in review and refused; GraphQL create isn't in the suite. It goes through the same hooks as REST.
+  - **The admin UI and a standalone server for the new tests:** the check doesn't depend on transactions, and the admin uses the same REST route.
+  - **A `validate` that changes data:** can't be detected; it's a host rule in the README.
+
+## 2026-12-01: the write check held to the database's answer
+
+Suite: 50 tests before, 55 after (`npm test`). The new tests are in `write-check.test.ts`, on their own MongoDB in memory as a replica set, with text, number and ObjectId ID collections.
+
+- **Promises** (CHANGELOG Unreleased, README "Access").
+  - The write check allows a write only when MongoDB, asked the same `manage` query about the saved document, matches it.
+  - Nothing is converted: values and operands must be in their stored form, and IDs must exist, spelled as stored, in `not_equals` and `not_in` too.
+  - Empty fields match `not_equals` and `exists: false` as the database does, so a host query like "this site, and not labeled OUT" works on a document without a label.
+  - A query answer is refused when a later collection `beforeChange` hook or a field `beforeChange` hook could change values, and for negative text compares under a MongoDB collation.
+  - Restock's own writes use a copy of the request; the caller's context is unchanged and other writes on it are still checked.
+- **Covered.**
+  - "holds for every operator, field type and spelling in the table, on create and update": every operator over a table of stored and differently spelled values and operands (ObjectId, text and number IDs, a hasMany relationship, text, number, checkbox and select), on create and update, each allowed write checked with `payload.count` on the stored document. It also fails if the check refuses a write in stored form that the database matches, outside a short list refused on purpose (`exists` on a list, `not_in` on an empty plain field, `exists: false` on an empty string).
+  - "allows a correct host query with not_equals on a field the document leaves empty".
+  - "refuses a query answer when a hook could change values after the check, and still allows a true answer" (a trailing collection hook, and a field hook inside an array).
+  - "refuses a negative text comparison when the database compares text with a collation".
+  - "Restock’s own writes mark only their own request copy, so other work on the same request is still checked".
+  - The unit table in `restock.test.ts` gained an absent ID with `equals` (no match) and with `not_equals` (refused).
+- **Mutation checks**, each made by hand and edited back, each failing at least one test: stored IDs not looked up; negative operands not checked; negative ID operands allowed when not stored; the empty `not_in` rule dropped; an empty field failing negatives; plain values not type-checked; the trailing collection hook ignored; field hooks ignored; `asInternal` marking the caller's request; the collation setting ignored.
+- **Gaps skipped (and why).**
+  - **Postgres and SQLite:** the SQL rules are reasoned from Payload's adapter code; Restock is tested on MongoDB only.
+  - **A real collation:** the test sets the adapter's `collation` setting and checks the refusal; it doesn't run MongoDB with one.
+  - **The new tests on a standalone server:** the check doesn't depend on transactions, and `standalone.test.ts` already covers refusals there.
+
+## 2026-12-01: writes checked before they're saved
+
+Suite: 39 tests before, 50 after (`npm test`). Newest entries are at the top; the older ones below the 2026-11-26 entry run oldest first.
+
+- **Promises** (CHANGELOG Unreleased, README "Access").
+  - A create or update by a signed-in person from `userSlug` must match their `manage` query as it will be saved, or it's refused with a 403 and nothing is written, with or without transactions.
+  - A query answer allows writes only for that kind of requester; with no user, another auth collection or `restockTrusted`, only `true` does.
+  - Server code that overrides access and sets `restockTrusted` may write; Restock's own writes aren't checked.
+  - A query with a blank, missing or wrongly typed value, or a blank or miscased key, is no query.
+  - The cart list is refused only on a no from `approve`, and a query lists only what it allows.
+  - The draft endpoint takes a site ID only.
+- **Covered.**
+  - Refused writes with no transactions: `standalone.test.ts`, all 4 tests (create on suppliers, settings and items; an update leaves every stored field as it was; a bulk update leaves every document in place).
+  - The same with transactions, through the Local API and REST: `restock.test.ts`: "keeps a query answer’s writes on the person’s own site, on create and update, and saves nothing else"; "refuses each document of a bulk move to another site, through the Local API and REST, and leaves them where they were".
+  - Requesters: "refuses access-checked writes with no signed-in person, or one from another sign-in collection, and saves nothing"; "allows an access-checked write with restockTrusted set only on a true answer"; "lets server code that overrides access, with restockTrusted set, write on the same request after an access-checked write"; "records a cart for a person who may approve the order, whatever their manage access says".
+  - Queries: "treats a query with a blank, missing or wrongly typed value, or a blank key, as no query"; "matches a query against a document in memory, for the write check".
+  - Endpoints: "lists cart orders by the approve answer: a query shows the orders it allows, the same empty list wherever it allows none, and no is a 403"; "asks for a draft’s site by its ID".
+- **Mutation checks**, each made by hand and edited back, each failing at least one test: the check removed; the check moved to `afterChange`; Restock's own writes no longer skipped; `restockTrusted` ignored; an unknown operator matching; a list field needing every element; the cart list going back to the supplier-based site check; and one rule dropped at a time from the query checks (`undefined`, `null`, blank string, `NaN`, `{}`, an empty `not_in`, a blank list element, a non-boolean `exists`, a blank key, a miscased `and`/`or`, an empty `and`/`or`). The `null` rule first passed when dropped, because a later line threw on `null` instead; that line now checks for `null` itself, and the test fails without the rule.
+- **Gaps skipped (and why).**
+  - **GraphQL and the admin UI:** they reach the same collection access and hooks as the Local API and REST.
+  - **Postgres and SQLite:** Restock is tested on MongoDB only.
+  - **Kitting's suppliers:** they keep Kitting's own access, which the host sets.
+
+## 2026-11-26: sweep after the transaction fix
+
+Suite: 27 tests before, 34 after (`npm test`). Two new files, both with a made-up Payload and no database. Since the 2026-11-11 entries: the transaction fix (`bec7a21`) and the exact-`true` rule for `notify.canSend` (`bf00766`), both released in 0.1.3. This entry is at the top; the older ones below run oldest first.
+
+- **Promises.**
+  - Finds that can run inside a request's transaction pass `pagination: false`, and any limit still applies (CHANGELOG 0.1.3).
+  - The arrival email goes out only when `canSend` answers exactly `true`, once per delivered parcel (CHANGELOG 0.1.3, README "Shipments and arrivals").
+  - Access: `read`, `manage` and `approve` count only as exactly `true` or a query applied to the order; endpoints answer 403 and the admin page reads nothing (README "Access").
+  - Site isolation, the order life cycle, whole packs, and nothing approved or ordered by Restock (README, `docs/decisions.md`).
+  - Receiving: more than ordered is refused, a refused receipt writes nothing, and lots are never made up (README "Receiving").
+  - A delivery never adds stock; the same event twice changes nothing; another site's tracker is refused (README "Safety").
+  - Exports: one document feeds the JSON, CSV and PDF; CSV formula cells are defused; only http and https links (README "Placing an order").
+  - The cart API changes only its own status (`docs/decisions.md`, Tier 2).
+  - Each works alone: Kitting is an optional peer behind a guarded import (`docs/decisions.md`).
+  - The try-out app runs only on its throwaway database (README "Commands").
+- **Covered.**
+  - No paginated finds with a `req`: `transactions.test.ts`: "numbering a new order reads the highest number so far without a count, and still asks for one row"; "building the purchase-order document reads the site’s settings without a count, and still asks for one row"; "the other finds made with a req don’t paginate either: settings, drafting, deliveries, arrivals and the cart list".
+  - `canSend` exactly `true`: `kitting.test.ts`: "sends the arrival email only when canSend answers exactly true" (truthy answers, real database); `notify.test.ts`: all four tests.
+  - One email per parcel, a delivery never adds stock, idempotent events, another site's tracker: `kitting.test.ts`: "tracks shipments, and a delivered event lists the order but never adds stock, once".
+  - Access answers read strictly: `restock.test.ts`: "refuses a truthy non-true answer, a malformed or unrunnable query, and a throw; applies a query; never 500s" (`allows` and the export endpoint); `view.test.ts`: "reads orders only when read answers true or a well-formed query, and suppliers only when manage does".
+  - Who may do what, with refusals: `restock.test.ts`: "moves draft → approved → ordered by hand, refuses the rest, and freezes lines after the draft"; "keeps each site’s suppliers and orders to itself, and lets viewers only read"; "drafts only for people who manage that site"; "records what arrived, for people who manage that site only"; "lists approved orders and records the cart, for people who may place orders, and changes nothing else"; "shows arrivals and the confirm actions only to people who may receive".
+  - Site isolation and whole packs: `restock.test.ts`: "refuses lines from another supplier or site, and packs that aren’t whole"; `kitting-0.1.test.ts`: "drafts from Kitting’s below-level list, for this site only, in whole packs".
+  - Receiving: `kitting.test.ts`: "adds stock (with lots) through Kitting, refuses more than ordered, and moves the order on"; "asks for lot and use-by on lot-tracked supplies, and records missing items as a partial receipt".
+  - Exports and outputs: `restock.test.ts`: "builds every export from one document, with the site’s own buyer details, for people who may read the order"; "gives quick-order lines, an email draft and product links"; `pure.test.ts`: "quotes commas, quotes and line breaks, and defuses cells a spreadsheet would run"; "runs onto more pages on Letter, numbering each one, with every line in the text".
+  - Each works alone: `pure.test.ts`: "depends on no other package from this set; Kitting is an optional peer, reached only by a guarded dynamic import"; `restock.test.ts`: "drafts from the host’s own needs, at least the minimum, one draft per supplier".
+  - The try-out app's database guard: `tryout.test.ts`: both tests.
+- **Gaps added.**
+  - **The transaction fix had no test** (3 tests, `test/transactions.test.ts`). A made-up Payload records what `find` is asked. The first two tests drive the two paths `bec7a21` changed: the orders `beforeChange` hook on create (`nextNumber`) and `purchaseOrderDocument` (the settings read). Each asserts the find made with a `req` passes `pagination: false` and still asks for `limit: 1`. The third drives the other seven finds made with a `req` (the settings clash check, three in drafting, two in `tracking.ts`, the cart list), which already skipped the count through `list` or by hand, so a later edit can't bring the race back unnoticed. Each check also counts the finds, so it can't pass by making none.
+  - **Fail first.** With `src/collections.ts` and `src/document.ts` restored from `bec7a21^`, `npx vitest run test/transactions.test.ts` gave 2 failed and 1 passed: "find on purchase-orders: expected undefined to be false" and "find on restock-settings: expected undefined to be false". With the fix back: 3 passed.
+  - **The arrival email's other refusals** (4 tests, `test/notify.test.ts`). The existing test covered truthy answers. Added: `true` (plain and async) and no `canSend` send once, and a repeated event sends nothing more; `false`, `0`, `''`, `null` and `undefined` send nothing; a `canSend` that throws or rejects sends nothing, the delivery is still recorded and the error is logged; blank recipients send nothing; a delivery inside a caller's transaction sends nothing, because that transaction could still roll back.
+  - **Mutation checks** on `src/tracking.ts`, each a Python string replace restored with `git checkout` (SHA-256 checked). All 4 fail `notify.test.ts`: `!== true` made `=== false`; the `.catch` on the email removed; the caller's-transaction condition removed; the no-recipients return removed.
+- **Gaps skipped (and why).**
+  - **The race itself.** `NoSuchTransaction` came up about 1 time in 7 in another plugin and isn't reproduced here. A test that only fails sometimes proves little; the tests pin the argument that removes the race.
+  - **Payload honoring `pagination: false`** (no count query sent): framework internals.
+  - **The two finds in the admin view** (`RestockView`): they take no `req`, run outside any transaction and already pass `pagination: false`. Their access decision is covered in `view.test.ts`.
+  - **`mayManageSite`, the draft endpoint's site check, with answers other than `true` or a query:** not covered here. A test belongs with a change to that function, so it has gone to the lead.
+  - **Email wording and HTML escaping:** the subject and recipients are asserted; the body is presentation.
+  - **Never stores vendor credentials, tags, license and release files:** as in the 2026-11-10 entries, review questions with nothing to run.
+
 ## 2026-11-09, day one (step 1: data model)
 
 4 tests, against an in-memory MongoDB replica set.

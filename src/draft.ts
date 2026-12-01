@@ -109,23 +109,23 @@ export async function draftOrders(payload: Payload, options: { scope?: ID | null
         const have = new Set(((draft.lines ?? []) as Doc[]).map((l) => String(idOf(l.item))))
         const fresh = lines.filter((l) => !have.has(String(l.item.id)))
         if (!fresh.length) continue
-        await asInternal(req, () =>
+        await asInternal(req, (own) =>
           payload.update({
             collection: o.orders as CollectionSlug,
             id: draft.id,
             data: { lines: [...((draft.lines ?? []) as Doc[]).map((l) => ({ ...l, item: idOf(l.item) })), ...fresh.map((l) => ({ item: l.item.id, packs: l.packs, why: l.why }))] } as never,
             ...sys,
-            req,
+            req: own,
           }),
         )
         result.added.push({ id: draft.id, number: String(draft.number), supplier: draft.supplier, lines: fresh.length })
       } else {
-        const doc = (await asInternal(req, () =>
+        const doc = (await asInternal(req, (own) =>
           payload.create({
             collection: o.orders as CollectionSlug,
             data: { supplier: supplierID, status: 'draft', lines: lines.map((l) => ({ item: l.item.id, packs: l.packs, why: l.why })), ...(o.scopeField ? { [o.scopeField]: scope } : {}) } as never,
             ...sys,
-            req,
+            req: own,
           }),
         )) as Doc
         result.created.push({ id: doc.id, number: String(doc.number), supplier: supplierID as unknown as ID, lines: lines.length })

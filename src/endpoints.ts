@@ -21,7 +21,10 @@ const bodyOf = async (req: PayloadRequest): Promise<Body> => (typeof req.json ==
  */
 export const mayManageSite = (req: PayloadRequest, scope: ID | null) => mayOnSite(req, restockOf(req.payload).manage, scope)
 
-/** The same check for any of Restock's access functions (`approve` for the Console's cart). */
+/** A site's ID as a request gives it: a non-blank string or a finite number. Anything else is no ID. */
+const scopeID = (v: unknown): ID | null => ((typeof v === 'string' && v.trim() !== '') || (typeof v === 'number' && Number.isFinite(v)) ? (v as ID) : null)
+
+/** The same check for any of Restock's access functions. */
 export async function mayOnSite(req: PayloadRequest, check: Access, scope: ID | null): Promise<boolean> {
   const o = restockOf(req.payload)
   if (!req.user || req.user.collection !== o.userSlug) return false
@@ -51,8 +54,8 @@ export const restockEndpoints: Endpoint[] = [
       const o = restockOf(req.payload)
       if (!req.user) return json({ message: 'Sign in first.' }, 401)
       const body = await bodyOf(req)
-      const scope = o.scopeField ? ((body.scope as ID | undefined) ?? null) : null
-      if (o.scopeField && scope === null) return json({ message: `Say which ${o.scopeField}.` }, 400)
+      const scope = o.scopeField ? scopeID(body.scope) : null
+      if (o.scopeField && scope === null) return json({ message: `Say which ${o.scopeField}, by its ID.` }, 400)
       if (!(await mayManageSite(req, scope))) return json({ message: 'You can’t draft orders here.' }, 403)
       try {
         return json(await draftOrders(req.payload, { scope, req: { user: req.user, payload: req.payload } as PayloadRequest }))
@@ -96,8 +99,9 @@ export const restockEndpoints: Endpoint[] = [
       if (!req.user || req.user.collection !== o.userSlug) return json({ message: 'Sign in first.' }, 401)
       const scope = o.scopeField ? ((req.searchParams.get('scope') as ID | null) ?? null) : null
       if (o.scopeField && scope === null) return json({ message: `Say which ${o.scopeField}.` }, 400)
-      const access = await trueOrWhere(() => o.approve({ req } as never))
-      if (access === false || (access !== true && o.scopeField && !(await mayOnSite(req, o.approve, scope)))) return json({ message: 'You can’t place orders here.' }, 403)
+      // Refused only when approve answers no. A query lists just the orders it allows, so a site with none of them
+      // gives the same empty list whether or not it has orders.
+      if ((await trueOrWhere(() => o.approve({ req } as never))) === false) return json({ message: 'You can’t place orders here.' }, 403)
       try {
         const orders = await ordersForCart(req.payload, { scope, req: { user: req.user, payload: req.payload } as PayloadRequest })
         const allowed = []
@@ -161,8 +165,11 @@ export const restockEndpoints: Endpoint[] = [
       if (order === undefined || typeof body.trackingNumber !== 'string') return json({ message: 'Say which order and tracking number.' }, 400)
       if (!(await allows(req, o.manage, o.orders, order))) return json({ message: 'You can’t update this order.' }, 403)
       const doc = (await req.payload.findByID({ collection: o.orders as never, id: order, depth: 0, overrideAccess: true, disableErrors: true })) as Record<string, any> | null // eslint-disable-line @typescript-eslint/no-explicit-any
-      const scope = o.scopeField && doc ? (doc[o.scopeField] as ID) : null
-      return json(await markDelivered(req.payload, { trackingNumber: body.trackingNumber, scope }))
+      if (!doc) return json({ message: 'You can’t update this order.' }, 403)
+      const scope = o.scopeField ? (doc[o.scopeField] as ID) : null
+      // Only the order the person may update is looked at, and a number found nowhere on it is simply not found.
+      const result = await markDelivered(req.payload, { trackingNumber: body.trackingNumber, scope, order: doc.id as ID })
+      return json(result.status === 'wrong-site' ? { status: 'not-found' } : result)
     },
   },
 ]

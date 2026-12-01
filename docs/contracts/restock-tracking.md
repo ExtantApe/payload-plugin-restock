@@ -28,13 +28,15 @@ import { markDelivered } from '@extantape/payload-plugin-restock'
 await markDelivered(payload, {
   trackerId: 'trk_…',            // or { carrier, trackingNumber }
   scope?: tenantId,               // when given, it must be the shipment's site, or nothing changes
+  order?: orderId,                // when given, only that order's shipments are looked at (added 2026-12-01)
   deliveredAt?: '2026-11-09T…',  // the carrier's time; default now
 })
 // → { status: 'delivered' | 'already' | 'not-found' | 'wrong-site', order?, number? }
 ```
 
 - **Idempotent:** the same event twice is a no-op (`already`).
-- **Unknown or another site's tracker:** nothing changes (`not-found` or `wrong-site`).
+- **Unknown or another site's tracker:** nothing changes (`not-found` or `wrong-site`). With `order`, a tracker that isn't on that order is `not-found`.
+- **2026-12-01:** staff marking a shipment delivered by hand on the order page now pass that order, and any answer other than delivered or already reads as not found on that order.
 - **Writes:** only the shipment's status and time, an order history entry, and the optional staff email ("arrived, please confirm"). Never stock.
 
 ## The first site's wiring (the site's side)

@@ -1,16 +1,19 @@
 import { mongooseAdapter } from '@payloadcms/db-mongodb'
 import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { buildConfig, getPayload, type Access, type CollectionConfig, type Field, type Payload } from 'payload'
+import { REST_PATCH } from '@payloadcms/next/routes'
+import { baseIDField, buildConfig, getPayload, type Access, type CollectionConfig, type Field, type Payload, type PayloadRequest, type SanitizedConfig } from 'payload'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import { awaitingConfirmation, draftOrders, orderOutputs, restockPlugin } from '../src/index.js'
-import { trueOrWhere } from '../src/access.js'
-import { allows } from '../src/util.js'
+import { docToCheck, matchesDoc, trueOrWhere, type DocCheck, type DocField } from '../src/access.js'
+import { docFields, queryWritesRefused, valuesMayChange } from '../src/collections.js'
+import { allows, TRUSTED } from '../src/util.js'
 
 // Made-up suppliers, items, sites and people throughout. No real account numbers or prices.
 type Doc = Record<string, any> // eslint-disable-line @typescript-eslint/no-explicit-any
 
 let payload: Payload
+let built: SanitizedConfig
 let hostNeeds: { supplierItem: unknown; packs: number; why?: string }[] = []
 let mongo: MongoMemoryReplSet
 const ids = (v: unknown) => ((v as unknown[]) ?? []).map((t) => (t && typeof t === 'object' ? String((t as Doc).id) : String(t)))
@@ -37,7 +40,7 @@ const get = (collection: string, id: unknown) => payload.findByID({ collection: 
 beforeAll(async () => {
   mongo = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } })
   payload = await getPayload({
-    config: await buildConfig({
+    config: (built = await buildConfig({
       secret: 'test-secret-not-for-production',
       telemetry: false,
       typescript: { autoGenerate: false },
@@ -45,6 +48,8 @@ beforeAll(async () => {
       collections: [
         { slug: 'tenants', fields: [{ name: 'name', type: 'text' }] },
         { slug: 'users', auth: true, fields: [{ name: 'role', type: 'text' }, { name: 'tenants', type: 'relationship', relationTo: 'tenants', hasMany: true }] },
+        // A second sign-in collection, for people who aren't Restock's users.
+        { slug: 'members', auth: true, fields: [{ name: 'role', type: 'text' }, { name: 'tenants', type: 'relationship', relationTo: 'tenants', hasMany: true }] },
       ],
       admin: { user: 'users' },
       plugins: [
@@ -55,7 +60,7 @@ beforeAll(async () => {
           needs: async ({ scope }) => (String(scope) === String(siteA?.id) ? (hostNeeds as never) : []),
         }),
       ],
-    }),
+    })),
   })
   siteA = await create('tenants', { name: 'Site A' })
   siteB = await create('tenants', { name: 'Site B' })
@@ -120,11 +125,42 @@ describe('purchase orders', () => {
     const other = await supplierWithItems(siteA)
     const b = await supplierWithItems(siteB)
     const make = (lines: Doc[]) => create('purchase-orders', { tenant: siteA.id, supplier: supplier.id, lines }, as(staffA))
-    await expect(make([{ item: other.mailer.id, packs: 1 }])).rejects.toThrow(/another supplier/)
-    await expect(make([{ item: b.mailer.id, packs: 1 }])).rejects.toThrow()
+    await expect(make([{ item: other.mailer.id, packs: 1 }])).rejects.toThrow(/isn’t available from this supplier here/)
+    await expect(make([{ item: b.mailer.id, packs: 1 }])).rejects.toThrow(/isn’t available from this supplier here/)
     await expect(make([{ item: mailer.id, packs: 1.5 }])).rejects.toThrow(/whole number/)
-    await expect(create('purchase-orders', { tenant: siteA.id, supplier: b.supplier.id }, as(staffA))).rejects.toThrow(/another tenant/)
-    await expect(create('supplier-items', { tenant: siteA.id, supplier: b.supplier.id, sku: 'X', name: 'x' }, as(staffA))).rejects.toThrow(/another tenant/)
+    await expect(create('purchase-orders', { tenant: siteA.id, supplier: b.supplier.id }, as(staffA))).rejects.toThrow(/isn’t available here/)
+    await expect(create('supplier-items', { tenant: siteA.id, supplier: b.supplier.id, sku: 'X', name: 'x' }, as(staffA))).rejects.toThrow(/isn’t available here/)
+  })
+
+  it('gives one answer for a line or link that is missing, on another site or from another supplier, naming nothing from it', async () => {
+    const { supplier, label } = await supplierWithItems(siteA)
+    const other = await supplierWithItems(siteA)
+    const b = await supplierWithItems(siteB)
+    const absent = 'f'.repeat(24)
+    // An item of this very supplier that sits on another site, as older or imported data might.
+    await payload.db.updateOne({ collection: 'supplier-items', id: label.id, data: { tenant: siteB.id } })
+    const why = (p: Promise<unknown>) => p.then(
+      () => 'allowed',
+      (e: Error & { status?: number }) => `${e.status} ${e.message}`,
+    )
+    const make = (item: unknown) => why(create('purchase-orders', { tenant: siteA.id, supplier: supplier.id, lines: [{ item, packs: 1 }] }, as(staffA)))
+    const lines = [await make(other.mailer.id), await make(b.mailer.id), await make(label.id), await make(absent)]
+    const links = [
+      await why(create('purchase-orders', { tenant: siteA.id, supplier: b.supplier.id }, as(staffA))),
+      await why(create('purchase-orders', { tenant: siteA.id, supplier: absent }, as(staffA))),
+    ]
+    const itemLinks = [
+      await why(create('supplier-items', { tenant: siteA.id, supplier: b.supplier.id, sku: 'X', name: 'x' }, as(staffA))),
+      await why(create('supplier-items', { tenant: siteA.id, supplier: absent, sku: 'X', name: 'x' }, as(staffA))),
+    ]
+    for (const answers of [lines, links, itemLinks]) {
+      expect(new Set(answers).size, answers.join(' | ')).toBe(1)
+      expect(answers[0]).not.toBe('allowed')
+      // The same SKUs and supplier name exist on both sites, so naming either would tell the sites apart.
+      expect(answers[0]).not.toMatch(/S-000|Example Packaging|tenant/)
+    }
+    expect(lines[0]).toMatch(/^400 /)
+    expect(links[0]).toBe(itemLinks[0])
   })
 
   it('keeps each site’s suppliers and orders to itself, and lets viewers only read', async () => {
@@ -387,6 +423,31 @@ describe('arrivals: access', () => {
     expect(after.history.at(-1)).toMatchObject({ to: 'received', note: 'Received 2 × S-0001. Received in full' })
     expect(String(after.history.at(-1).by)).toBe(String(staffA.id))
   })
+
+  it('marks by hand only a shipment on the order named, and answers the same for a number found nowhere on it', async () => {
+    const placed = async (site: Doc, trackingNumber: string) => {
+      const { supplier, mailer } = await supplierWithItems(site)
+      const po = await create('purchase-orders', { tenant: site.id, supplier: supplier.id, lines: [{ item: mailer.id, packs: 1 }] })
+      await update('purchase-orders', po.id, { status: 'approved' })
+      await update('purchase-orders', po.id, { status: 'ordered' })
+      return update('purchase-orders', po.id, { shipments: [{ carrier: 'UPS', trackingNumber }] })
+    }
+    const theirs = await placed(siteA, 'EX-ON-A')
+    const sameSite = await placed(siteA, 'EX-ALSO-A')
+    const mine = await placed(siteB, 'EX-ON-B')
+    const delivered = payload.config.endpoints.find((e) => e.path === '/restock/delivered')!
+    const call = async (user: Doc, body: Doc) => {
+      const res = (await delivered.handler({ payload, user: { ...user, collection: 'users' }, json: async () => body } as never)) as Response
+      return [res.status, await res.json()]
+    }
+    const unknown = await call(staffB, { order: mine.id, trackingNumber: 'EX-NOWHERE' })
+    expect(unknown).toEqual([200, { status: 'not-found' }])
+    // A number on another site's order, or on another order of the same site, is treated as unknown and left alone.
+    expect(await call(staffB, { order: mine.id, trackingNumber: 'EX-ON-A' })).toEqual(unknown)
+    expect(await call(staffA, { order: theirs.id, trackingNumber: 'EX-ALSO-A' })).toEqual(unknown)
+    for (const po of [theirs, sameSite]) expect((await get('purchase-orders', po.id)).shipments[0].status).toBe('in-transit')
+    expect((await call(staffB, { order: mine.id, trackingNumber: 'EX-ON-B' }))[1]).toMatchObject({ status: 'delivered' })
+  })
 })
 
 describe('only an exact true, or a query that matches (test audit 2026-11-11)', () => {
@@ -430,7 +491,7 @@ describe('only an exact true, or a query that matches (test audit 2026-11-11)', 
   })
 })
 
-describe('collection access read strictly, and every write kept in scope (2026-11-26)', () => {
+describe('collection access read strictly, and writes checked against the person’s manage answer', () => {
   const opts = () => payload.config.custom!.restock as { read: unknown; manage: unknown }
 
   it('refuses reads and writes on a truthy non-true or malformed answer', async () => {
@@ -476,19 +537,320 @@ describe('collection access read strictly, and every write kept in scope (2026-1
     expect((await update('suppliers', mine.id, { name: 'Own site supplier, renamed' }, as(staffA))).name).toBe('Own site supplier, renamed')
   })
 
-  it('treats a query whose condition would match every row as no query', async () => {
-    for (const where of [{ tenant: { not_equals: undefined } }, { tenant: { not_in: [] } }, { name: { like: '' } }, { name: { contains: '' } }, { or: [{ tenant: { not_in: [] } }] }])
-      expect(await trueOrWhere(() => where), JSON.stringify(where)).toBe(false)
-    expect(await trueOrWhere(() => ({ tenant: { in: [] } }))).toEqual({ tenant: { in: [] } })
-    expect(await trueOrWhere(() => ({ tenant: { equals: null } }))).toEqual({ tenant: { equals: null } })
+  it('treats a query with a blank, missing or wrongly typed value, or a blank key, as no query', async () => {
+    const refused: unknown[] = [
+      { tenant: { not_equals: undefined } },
+      { tenant: { not_equals: null } },
+      { tenant: { equals: '' } },
+      { name: { like: ' ' } },
+      { name: { contains: '' } },
+      { tenant: { equals: Number.NaN } },
+      { tenant: { equals: {} } },
+      { tenant: { not_in: [] } },
+      { tenant: { not_in: [null] } },
+      { tenant: { in: [''] } },
+      { tenant: { in: [{}] } },
+      { tenant: { exists: 'true' } },
+      { '': { equals: 'x' } },
+      { ' ': { equals: 'x' } },
+      { AND: [{ tenant: { equals: 'x' } }] },
+      { Or: [{ tenant: { equals: 'x' } }] },
+      { AND: { equals: 'x' } },
+      { Or: { exists: true } },
+      { or: [] },
+      { or: [{ tenant: { not_in: [] } }] },
+    ]
+    for (const where of refused) expect(await trueOrWhere(() => where), JSON.stringify(where) ?? String(where)).toBe(false)
+    for (const kept of [{ tenant: { in: [] } }, { tenant: { equals: 'site-a' } }, { tenant: { exists: false } }, { and: [{ tenant: { in: ['site-a', 'site-b'] } }] }])
+      expect(await trueOrWhere(() => kept)).toEqual(kept)
   })
 
-  it('answers the cart list the same way for people who may not place orders on a site, whether or not it has orders', async () => {
+  it('matches a query against a document in memory, for the write check', async () => {
+    // A stand-in database: IDs a, b, c and x1 are stored; it reads 'A' as a, as a database that normalizes IDs would.
+    const stored = new Map<string, string>([['a', 'a'], ['A', 'a'], ['b', 'b'], ['c', 'c'], ['x1', 'x1']])
+    const check = (over: Partial<DocCheck> = {}): DocCheck => ({
+      fields: new Map<string, DocField>([
+        ['id', { kind: 'id', to: 'things', relation: false }],
+        ['tenant', { kind: 'id', to: 'tenants', relation: true }],
+        ['tenants', { kind: 'id', to: 'tenants', relation: true, hasMany: true }],
+        ['name', { kind: 'string' }],
+        ['count', { kind: 'number' }],
+        ['done', { kind: 'boolean' }],
+      ]),
+      idType: () => 'text',
+      storedID: async (_collection, id) => stored.get(String(id)),
+      exactText: true,
+      ...over,
+    })
+    const cases: [string, Doc, Doc, boolean][] = [
+      ['equals an ID', { tenant: { equals: 'a' } }, { tenant: 'a' }, true],
+      ['equals another ID', { tenant: { equals: 'a' } }, { tenant: 'b' }, false],
+      ['the document ID', { id: { equals: 'x1' } }, { id: 'x1' }, true],
+      ['in, on a single value', { tenant: { in: ['a', 'b'] } }, { tenant: 'b' }, true],
+      ['not_in, on a single value', { tenant: { not_in: ['a'] } }, { tenant: 'b' }, true],
+      ['equals an ID the database doesn’t have', { tenant: { equals: 'zz' } }, { tenant: 'b' }, false],
+      ['an empty in matches nothing', { tenant: { in: [] } }, { tenant: 'a' }, false],
+      ['hasMany: in matches when any element does', { tenants: { in: ['a'] } }, { tenants: ['b', 'a'] }, true],
+      ['hasMany: equals matches when any element does', { tenants: { equals: 'a' } }, { tenants: ['b', 'a'] }, true],
+      ['hasMany: not_in fails when any element is listed', { tenants: { not_in: ['a'] } }, { tenants: ['b', 'a'] }, false],
+      ['hasMany: not_equals fails when any element equals', { tenants: { not_equals: 'a' } }, { tenants: ['b', 'a'] }, false],
+      ['hasMany: not_equals passes when none does', { tenants: { not_equals: 'c' } }, { tenants: ['b', 'a'] }, true],
+      ['hasMany: an empty list passes not_in', { tenants: { not_in: ['a'] } }, { tenants: [] }, true],
+      ['an empty field fails equals', { tenant: { equals: 'a' } }, {}, false],
+      ['an empty field fails in', { name: { in: ['n'] } }, { name: null }, false],
+      ['an empty field passes not_equals', { tenant: { not_equals: 'a' } }, {}, true],
+      ['an empty text field passes not_equals', { name: { not_equals: 'n' } }, { name: null }, true],
+      ['an empty relationship passes not_in', { tenant: { not_in: ['a'] } }, { tenant: null }, true],
+      ['an empty plain field fails not_in', { name: { not_in: ['n'] } }, {}, false],
+      ['an empty field passes exists: false', { tenant: { exists: false } }, {}, true],
+      ['a present field fails exists: false', { tenant: { exists: false } }, { tenant: 'a' }, false],
+      ['an empty string is neither there nor missing (exists: true)', { name: { exists: true } }, { name: '' }, false],
+      ['an empty string is neither there nor missing (exists: false)', { name: { exists: false } }, { name: '' }, false],
+      ['zero and false are there', { and: [{ count: { exists: true } }, { done: { exists: true } }] }, { count: 0, done: false }, true],
+      ['numbers compare as numbers', { count: { in: [3, 4] } }, { count: 4 }, true],
+      ['checkboxes compare as booleans', { done: { not_equals: true } }, { done: false }, true],
+      ['text compares exactly', { name: { equals: 'n' } }, { name: 'N' }, false],
+      ['and needs every part', { and: [{ tenant: { equals: 'a' } }, { name: { equals: 'n' } }] }, { tenant: 'a', name: 'm' }, false],
+      ['or needs one part', { or: [{ tenant: { equals: 'b' } }, { name: { equals: 'n' } }] }, { tenant: 'a', name: 'n' }, true],
+      ['several operators on one field all apply', { tenant: { in: ['a', 'b'], not_equals: 'a' } }, { tenant: 'a' }, false],
+    ]
+    // Each document stands for a stored row with nothing submitted over it.
+    const asDoc = (d: Doc) => docToCheck({}, d, check().fields.keys())
+    for (const [what, where, doc, expected] of cases) expect(await matchesDoc(where, asDoc(doc), check()), what).toBe(expected)
+    const throws: [string, Doc, Doc, Partial<DocCheck>?][] = [
+      ['an operator it doesn’t evaluate', { tenant: { like: 'a' } }, { tenant: 'a' }],
+      ['a comparison operator', { tenant: { greater_than: 1 } }, { tenant: 'a' }],
+      ['a dotted path', { 'tenant.id': { equals: 'a' } }, { tenant: 'a' }],
+      ['a field the query can’t use', { site: { equals: 'a' } }, { tenant: 'a' }],
+      ['in without a list', { tenant: { in: 'a' } }, { tenant: 'a' }],
+      ['equals with a list', { tenant: { equals: ['a'] } }, { tenant: 'a' }],
+      ['an operand of another type', { tenant: { equals: { name: 'A' } } }, { tenant: 'a' }],
+      ['a number for a text ID', { tenant: { in: [7] } }, { tenant: 'a' }],
+      ['a string for a number', { count: { not_equals: '4' } }, { count: 3 }],
+      ['a string for a checkbox', { done: { not_equals: 'true' } }, { done: false }],
+      ['a stored number held as a string', { count: { not_equals: 4 } }, { count: '3' }],
+      ['a populated relationship', { tenant: { equals: 'a' } }, { tenant: { id: 'a', name: 'A' } }],
+      ['an ID the database doesn’t have', { tenant: { not_equals: 'b' } }, { tenant: 'zz' }],
+      ['an ID spelled other than it’s stored', { tenant: { not_equals: 'b' } }, { tenant: 'A' }],
+      ['a negative operand spelled other than it’s stored', { tenant: { not_equals: 'A' } }, { tenant: 'b' }],
+      ['the same, in a list', { tenant: { not_in: ['c', 'A'] } }, { tenant: 'b' }],
+      ['a negative operand the database doesn’t have', { tenant: { not_equals: 'zz' } }, { tenant: 'b' }],
+      ['the same, inside an or that matches anyway', { or: [{ name: { equals: 'n' } }, { tenant: { not_in: ['A'] } }] }, { tenant: 'b', name: 'n' }],
+      ['an ID that isn’t known yet', { id: { not_equals: 'x1' } }, {}],
+      ['exists on a list', { tenants: { exists: false } }, {}],
+      ['a negative text comparison where text may compare loosely', { name: { not_equals: 'n' } }, { name: 'm' }, { exactText: false }],
+      ['a database that can’t tell', { tenant: { not_equals: 'b' } }, { tenant: 'a' }, { storedID: async () => Promise.reject(new Error('down')) }],
+    ]
+    for (const [what, where, doc, over] of throws) await expect(matchesDoc(where, asDoc(doc), check(over)), what).rejects.toThrow()
+  })
+
+  it('finds every way a value can change after the write check, and refuses what it doesn’t recognize', () => {
+    const hook = () => undefined
+    const hooked = { name: 'note', type: 'text', hooks: { beforeChange: [hook] } }
+    const plainText = { name: 'note', type: 'text' }
+    const configBlocks = [
+      { slug: 'clean', fields: [plainText] },
+      { slug: 'dirty', fields: [hooked] },
+    ]
+    const changes: [string, unknown[], unknown[]?][] = [
+      ['a top-level field hook', [hooked]],
+      ['inside a group', [{ name: 'g', type: 'group', fields: [hooked] }]],
+      ['inside a row', [{ type: 'row', fields: [hooked] }]],
+      ['inside a collapsible', [{ type: 'collapsible', label: 'c', fields: [hooked] }]],
+      ['inside an array', [{ name: 'a', type: 'array', fields: [hooked] }]],
+      ['inside an unnamed tab', [{ type: 'tabs', tabs: [{ label: 't', fields: [hooked] }] }]],
+      ['on a named tab', [{ type: 'tabs', tabs: [{ name: 't', hooks: { beforeChange: [hook] }, fields: [plainText] }] }]],
+      ['inside an inline block', [{ name: 'b', type: 'blocks', blocks: [{ slug: 'inline', fields: [hooked] }] }]],
+      ['in a referenced block', [{ name: 'b', type: 'blocks', blocks: [], blockReferences: ['dirty'] }], configBlocks],
+      ['in a referenced block given as an object', [{ name: 'b', type: 'blocks', blocks: [], blockReferences: [{ slug: 'x', fields: [hooked] }] }]],
+      ['in any config block, once a blocks field exists', [{ name: 'b', type: 'blocks', blocks: [{ slug: 'clean', fields: [plainText] }] }], configBlocks],
+      ['a block reference that can’t be found', [{ name: 'b', type: 'blocks', blocks: [], blockReferences: ['missing'] }]],
+      ['a rich text editor with beforeChange hooks', [{ name: 'r', type: 'richText', editor: { hooks: { beforeChange: [hook] } } }]],
+      ['a rich text editor not yet set up', [{ name: 'r', type: 'richText', editor: async () => ({}) }]],
+      ['an unknown field type', [{ name: 'x', type: 'custom' }]],
+      ['a field with no type', [{ name: 'x' }]],
+      ['hooks that aren’t a list', [{ name: 'x', type: 'text', hooks: { beforeChange: hook } }]],
+      ['fields that aren’t a list', [{ name: 'g', type: 'group', fields: {} }]],
+      ['config blocks that aren’t a list', [plainText], {} as never],
+    ]
+    for (const [what, fields, blocks] of changes) expect(valuesMayChange(fields, blocks ?? []), what).toBe(true)
+    const steady: [string, unknown[], unknown[]?][] = [
+      ['plain fields', [plainText, { name: 'n', type: 'number' }, { type: 'row', fields: [{ name: 'e', type: 'email' }] }]],
+      ['Payload’s own row ID hook', [{ name: 'a', type: 'array', fields: [{ name: 'id', type: 'text', hooks: { beforeChange: [baseIDField.hooks!.beforeChange![0]] } }] }]],
+      ['a hooked config block nothing can reach', [plainText], configBlocks],
+      ['clean blocks', [{ name: 'b', type: 'blocks', blocks: [], blockReferences: ['clean'] }], [configBlocks[0]!]],
+      ['a rich text editor with no beforeChange hooks', [{ name: 'r', type: 'richText', editor: { hooks: { beforeChange: [] } } }]],
+    ]
+    for (const [what, fields, blocks] of steady) expect(valuesMayChange(fields, blocks ?? []), what).toBe(false)
+    // Restock's own collections, as configured here, can use query answers.
+    for (const slug of ['suppliers', 'supplier-items', 'purchase-orders', 'restock-settings'])
+      expect(queryWritesRefused(payload.collections[slug as never]!.config, payload.config.blocks), slug).toBeNull()
+  })
+
+  it('checks only the submitted data’s own plain values, and refuses data it can’t read plainly', async () => {
+    const names = ['id', 'tenant', 'name', 'constructor', 'toString']
+    // Only own data properties count; `undefined` keeps the stored value; `id` comes only from the stored row.
+    const doc = docToCheck({ tenant: 'b', name: undefined, id: 'other' }, { id: 'x1', tenant: 'a', name: 'n' }, names)
+    expect([...doc]).toEqual([
+      ['id', 'x1'],
+      ['tenant', 'b'],
+      ['name', 'n'],
+      ['constructor', undefined],
+      ['toString', undefined],
+    ])
+    expect(docToCheck({}, null, ['id']).get('id')).toBeUndefined()
+    class Thing {
+      tenant = 'a'
+    }
+    const getter = Object.defineProperty({}, 'tenant', { get: () => 'a', enumerable: true })
+    const refused: [string, unknown][] = [
+      ['a __proto__ key, as JSON.parse makes it', JSON.parse('{"__proto__":{"tenant":"a"},"name":"x"}')],
+      ['a __proto__ key deep inside', JSON.parse('{"name":"x","shipTo":{"lines":[{"__proto__":{"tenant":"a"}}]}}')],
+      ['a constructor key', { name: 'x', group: { constructor: { prototype: { tenant: 'a' } } } }],
+      ['a toJSON key', { name: 'x', toJSON: 'a' }],
+      ['a toBSON key', { name: 'x', nested: { toBSON: 'a' } }],
+      ['values inherited from another object', Object.create({ tenant: 'a' })],
+      ['an instance of a class', new Thing()],
+      ['a value computed when read', getter],
+      ['a Proxy', new Proxy({ tenant: 'a' }, {})],
+      ['a Proxy inside', { name: 'x', lines: [new Proxy({}, {})] }],
+      ['a function value', { name: 'x', fn: () => 'a' }],
+      ['a symbol key', { name: 'x', [Symbol('k')]: 'a' }],
+      ['a list', [{ tenant: 'a' }]],
+      ['a loop', (() => { const x: Doc = { name: 'x' }; x.self = x; return x })()],
+    ]
+    for (const [what, data] of refused) expect(() => docToCheck(data, null, names), what).toThrow()
+    // Plain values, lists, Dates and objects with no prototype are fine.
+    expect(docToCheck(Object.assign(Object.create(null), { tenant: 'a', when: new Date(0), lines: [{ note: 'x' }] }), null, names).get('tenant')).toBe('a')
+    // A stored value that isn't plain can't be matched.
+    const check: DocCheck = { fields: new Map<string, DocField>([['tenant', { kind: 'id', to: 'tenants', relation: true }]]), idType: () => 'text', storedID: async (_c, id) => id, exactText: true }
+    for (const stored of [Object.defineProperty({}, 'tenant', { get: () => 'a' }), { tenant: ['a'] }, { tenant: { id: 'a' } }])
+      await expect(matchesDoc({ tenant: { equals: 'a' } }, docToCheck({}, stored, ['tenant']), check)).rejects.toThrow()
+    // Even by operators that would match any value that is there.
+    const text: DocCheck = { ...check, fields: new Map<string, DocField>([['name', { kind: 'string' }]]) }
+    for (const where of [{ name: { exists: true } }, { name: { not_equals: 'z' } }, { name: { not_in: ['z'] } }])
+      await expect(matchesDoc(where, docToCheck({}, { name: { text: 'a' } }, ['name']), text), JSON.stringify(where)).rejects.toThrow()
+    // A field the document wasn't built with can't be matched either.
+    await expect(matchesDoc({ tenant: { equals: 'a' } }, new Map(), check)).rejects.toThrow()
+    // A field named like something every JavaScript object carries is never one a query may name.
+    const flattenedFields = ['constructor', 'toString', 'hasOwnProperty', '__proto__', 'valueOf', 'note'].map((name) => ({ name, type: 'text' }))
+    expect([...docFields({ slug: 'things', flattenedFields } as never).keys()]).toEqual(['id', 'note'])
+  })
+
+  it('refuses access-checked writes with no signed-in person, or one from another sign-in collection, and saves nothing', async () => {
+    const o = opts()
+    const { manage } = o
+    const member = await create('members', { email: 'member-a@example.com', password: 'a-long-test-password', role: 'staff', tenants: [siteA.id] })
+    const count = async (where: Doc) => (await payload.count({ collection: 'suppliers' as never, where })).totalDocs
+    try {
+      // An answer that doesn't depend on who is asking.
+      o.manage = () => ({ tenant: { in: [String(siteA.id)] } })
+      for (const site of [siteA, siteB])
+        await expect(create('suppliers', { tenant: site.id, name: 'Nobody’s supplier' }, { overrideAccess: false })).rejects.toMatchObject({ status: 403 })
+      for (const site of [siteA, siteB])
+        await expect(create('suppliers', { tenant: site.id, name: 'Member’s supplier' }, { user: { ...member, collection: 'members' }, overrideAccess: false })).rejects.toMatchObject({ status: 403 })
+    } finally {
+      o.manage = manage
+    }
+    expect(await count({ name: { in: ['Nobody’s supplier', 'Member’s supplier'] } })).toBe(0)
+  })
+
+  it('refuses each document of a bulk move to another site, through the Local API and REST, and leaves them where they were', async () => {
+    const make = (name: string) => create('suppliers', { tenant: siteA.id, name })
+    const local = [await make('Bulk local 1'), await make('Bulk local 2')]
+    const result = await payload.update({ collection: 'suppliers' as never, where: { name: { like: 'Bulk local' } }, data: { tenant: siteB.id } as never, depth: 0, ...as(staffA) })
+    expect(result.errors).toHaveLength(2)
+    expect(result.docs).toHaveLength(0)
+
+    const rest = [await make('Bulk rest 1'), await make('Bulk rest 2')]
+    const { token } = await payload.login({ collection: 'users' as never, data: { email: 'staff-a@example.com', password: 'a-long-test-password' } })
+    const url = `http://localhost:3000/api/suppliers?${new URLSearchParams({ 'where[name][like]': 'Bulk rest', depth: '0' })}`
+    const response = await REST_PATCH(Promise.resolve(built))(
+      new Request(url, { method: 'PATCH', headers: { Authorization: `JWT ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ tenant: siteB.id }) }),
+      { params: Promise.resolve({ slug: ['suppliers'] }) },
+    )
+    const body = (await response.json()) as Doc
+    expect(body.errors).toHaveLength(2)
+    expect(body.docs ?? []).toHaveLength(0)
+    for (const s of [...local, ...rest]) expect(String((await get('suppliers', s.id)).tenant), s.name).toBe(String(siteA.id))
+  })
+
+  it('lets server code that overrides access, with restockTrusted set, write on the same request after an access-checked write', async () => {
+    const other = await create('suppliers', { tenant: siteB.id, name: 'Site B, changed by server code' })
+    const req = { user: { ...staffA, collection: 'users' }, context: {} } as unknown as PayloadRequest
+    const mine = await create('suppliers', { tenant: siteA.id, name: 'Same request, own site' }, { req, overrideAccess: false })
+    expect(String(mine.tenant)).toBe(String(siteA.id))
+    // Without the flag, a person's write is checked even with access overridden.
+    await expect(update('suppliers', other.id, { notes: 'unflagged' }, { req, overrideAccess: true })).rejects.toMatchObject({ status: 403 })
+    req.context[TRUSTED] = true
+    expect((await update('suppliers', other.id, { notes: 'flagged' }, { req, overrideAccess: true })).notes).toBe('flagged')
+    expect((await get('suppliers', other.id)).notes).toBe('flagged')
+  })
+
+  it('allows an access-checked write with restockTrusted set only on a true answer', async () => {
+    const req = { user: { ...staffA, collection: 'users' }, context: { [TRUSTED]: true } } as unknown as PayloadRequest
+    for (const site of [siteA, siteB])
+      await expect(create('suppliers', { tenant: site.id, name: 'Flagged and checked' }, { req, overrideAccess: false })).rejects.toMatchObject({ status: 403 })
+    expect((await payload.count({ collection: 'suppliers' as never, where: { name: { equals: 'Flagged and checked' } } })).totalDocs).toBe(0)
+    const o = opts()
+    const { manage } = o
+    try {
+      o.manage = () => true
+      expect(String((await create('suppliers', { tenant: siteB.id, name: 'Flagged, manage true' }, { req, overrideAccess: false })).tenant)).toBe(String(siteB.id))
+    } finally {
+      o.manage = manage
+    }
+  })
+
+  it('records a cart for a person who may approve the order, whatever their manage access says', async () => {
+    const { supplier, mailer } = await supplierWithItems(siteA)
+    const po = await create('purchase-orders', { tenant: siteA.id, supplier: supplier.id, lines: [{ item: mailer.id, packs: 2 }] }, as(staffA))
+    await update('purchase-orders', po.id, { status: 'approved' }, as(buyerA))
+    const cart = payload.config.endpoints.find((e) => e.path === '/restock/cart' && e.method === 'post')!
+    const o = opts()
+    const { manage } = o
+    try {
+      o.manage = () => false
+      const response = (await cart.handler({ payload, user: { ...buyerA, collection: 'users' }, json: async () => ({ order: po.id, status: 'filled' }) } as never)) as Response
+      expect(response.status).toBe(200)
+    } finally {
+      o.manage = manage
+    }
+    expect((await get('purchase-orders', po.id)).cartStatus).toBe('filled')
+  })
+
+  it('lists cart orders by the approve answer: a query shows the orders it allows, the same empty list wherever it allows none, and no is a 403', async () => {
     const siteC = await create('tenants', { name: 'Site C, nothing in it' })
+    const { supplier, mailer } = await supplierWithItems(siteA)
+    const po = await create('purchase-orders', { tenant: siteA.id, supplier: supplier.id, lines: [{ item: mailer.id, packs: 2 }] }, as(staffA))
+    await update('purchase-orders', po.id, { status: 'approved' }, as(buyerA))
     const list = payload.config.endpoints.find((e) => e.path === '/restock/cart/orders')!
     const get_ = (user: Doc, scope: unknown) => list.handler({ payload, user: { ...user, collection: 'users' }, searchParams: new URLSearchParams({ scope: String(scope) }) } as never) as Promise<Response>
-    expect((await get_(buyerA, siteC.id)).status).toBe(403)
-    expect((await get_(staffB, siteC.id)).status).toBe(403)
-    expect((await get_(staffB, siteA.id)).status).toBe(403)
+    const o = payload.config.custom!.restock as { approve: unknown }
+    const { approve } = o
+    try {
+      // A query on order fields, with no supplier fields in it.
+      o.approve = ({ req }: { req: PayloadRequest }) => ({ and: [{ tenant: { in: ids((req.user as Doc).tenants) } }, { status: { equals: 'approved' } }, { estimatedTotal: { less_than: 1000 } }] })
+      const mine = await get_(buyerA, siteA.id)
+      expect(mine.status).toBe(200)
+      expect(((await mine.json()) as Doc).orders.map((x: Doc) => String(x.id))).toContain(String(po.id))
+      const empty = [await get_(buyerA, siteC.id), await get_(staffB, siteA.id), await get_(staffB, siteC.id)]
+      for (const r of empty) {
+        expect(r.status).toBe(200)
+        expect(await r.text()).toBe('{"orders":[]}')
+      }
+      o.approve = () => false
+      expect((await get_(buyerA, siteA.id)).status).toBe(403)
+    } finally {
+      o.approve = approve
+    }
+  })
+
+  it('asks for a draft’s site by its ID', async () => {
+    const draft = payload.config.endpoints.find((e) => e.path === '/restock/draft')!
+    for (const scope of [{ id: siteA.id }, [siteA.id], '  ', null, true]) {
+      const response = (await draft.handler({ payload, user: { ...staffA, collection: 'users' }, json: async () => ({ scope }) } as never)) as Response
+      expect(response.status, JSON.stringify(scope)).toBe(400)
+    }
   })
 })

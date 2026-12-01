@@ -84,13 +84,13 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
       ...((order.history ?? []) as Doc[]),
       { at: new Date().toISOString(), by, from: order.status, to: result.status, note: [`Received ${result.received.map((x) => `${x.packs} × ${x.sku}`).join(', ')}`, options.note].filter(Boolean).join('. ') },
     ]
-    await asInternal(req, () =>
+    await asInternal(req, (own) =>
       payload.update({
         collection: o.orders as CollectionSlug,
         id: order.id,
         data: { status: result.status, lines: orderLines, history } as never,
         ...sys,
-        req,
+        req: own,
       }),
     )
     return result

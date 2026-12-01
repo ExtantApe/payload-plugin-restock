@@ -10,11 +10,12 @@ const OPEN = ['ordered', 'partly-received', 'received']
 /**
  * The carrier says a shipment arrived (crossing `restock-tracking`). Marks that shipment delivered and
  * puts the order on the "Arrived, please confirm" list; it never adds stock. The same event twice
- * changes nothing. With `scope`, a shipment on another site is left alone.
+ * changes nothing. With `scope`, a shipment on another site is left alone. With `order`, only that order is
+ * looked at.
  */
 export async function markDelivered(
   payload: Payload,
-  args: { trackerId?: string; carrier?: string; trackingNumber?: string; scope?: ID | null; deliveredAt?: string; req?: Req },
+  args: { trackerId?: string; carrier?: string; trackingNumber?: string; scope?: ID | null; order?: ID; deliveredAt?: string; req?: Req },
 ): Promise<DeliveredResult> {
   const o = restockOf(payload)
   const where: Where = args.trackerId
@@ -22,8 +23,10 @@ export async function markDelivered(
     : args.trackingNumber
       ? { 'shipments.trackingNumber': { equals: args.trackingNumber } }
       : { id: { exists: false } }
+  // With `order`, only that order's shipments are looked at.
+  const only: Where[] = args.order === undefined ? [] : [{ id: { equals: args.order } }]
   const result = await transaction(payload, args.req, async (req) => {
-    const orders = ((await payload.find({ collection: o.orders as CollectionSlug, where: { and: [where, { status: { in: OPEN } }] }, ...list, req })).docs as Doc[]).filter(
+    const orders = ((await payload.find({ collection: o.orders as CollectionSlug, where: { and: [where, { status: { in: OPEN } }, ...only] }, ...list, req })).docs as Doc[]).filter(
       (order) => !args.carrier || !args.trackingNumber || ((order.shipments ?? []) as Doc[]).some((sh) => sh.trackingNumber === args.trackingNumber && String(sh.carrier ?? '').toLowerCase() === args.carrier!.toLowerCase()),
     )
     if (!orders.length) return { status: 'not-found' } as DeliveredResult
@@ -42,7 +45,7 @@ export async function markDelivered(
       ...((order.history ?? []) as Doc[]),
       { at: new Date().toISOString(), by: null, from: order.status, to: order.status, note: `Shipment ${sh.trackingNumber} delivered (carrier); waiting for someone to confirm what arrived` },
     ]
-    await asInternal(req, () => payload.update({ collection: o.orders as CollectionSlug, id: order.id, data: { shipments, history } as never, ...sys, req }))
+    await asInternal(req, (own) => payload.update({ collection: o.orders as CollectionSlug, id: order.id, data: { shipments, history } as never, ...sys, req: own }))
     return { status: 'delivered', order: order.id, number: String(order.number) } as DeliveredResult
   })
   if (result.status === 'delivered' && result.order !== undefined && !args.req?.transactionID) await notifyArrived(payload, result.order).catch((error) => payload.logger.error({ err: error, msg: 'restock: arrival email not sent' }))
@@ -109,5 +112,5 @@ async function notifyArrived(payload: Payload, orderID: ID) {
   else await payload.sendEmail({ to, subject, text, html })
   const now = new Date().toISOString()
   const shipments = ((order.shipments ?? []) as Doc[]).map((sh) => (sh.status === 'delivered' && !sh.notifiedAt ? { ...sh, notifiedAt: now } : sh))
-  await transaction(payload, undefined, (req) => asInternal(req, () => payload.update({ collection: o.orders as CollectionSlug, id: order.id, data: { shipments } as never, ...sys, req })))
+  await transaction(payload, undefined, (req) => asInternal(req, (own) => payload.update({ collection: o.orders as CollectionSlug, id: order.id, data: { shipments } as never, ...sys, req: own })))
 }

@@ -1,4 +1,4 @@
-import { APIError, type Access, type CollectionSlug, type Payload, type PayloadRequest } from 'payload'
+import { APIError, isolateObjectProperty, type Access, type CollectionSlug, type Payload, type PayloadRequest } from 'payload'
 
 import { trueOrWhere } from './access.js'
 import type { ID, ResolvedRestock } from './types.js'
@@ -8,6 +8,13 @@ export type Req = Partial<PayloadRequest>
 
 /** Request-context key for writes Restock makes itself. Hosts never set it. */
 export const INTERNAL = 'restockInternal'
+
+/**
+ * Request-context key a host sets to `true` on its own server code's writes that pass a signed-in person's `user`
+ * with access overridden, so Restock's site check doesn't ask that person's `manage` access. Access-checked writes
+ * made with it set are allowed only on a `true` answer.
+ */
+export const TRUSTED = 'restockTrusted'
 
 export const restockOf = (payload: Payload): ResolvedRestock => {
   const o = payload.config.custom?.restock as ResolvedRestock | undefined
@@ -47,16 +54,14 @@ export async function transaction<T>(payload: Payload, req: Req | undefined, fn:
   }
 }
 
-/** Mark writes as Restock's own for the length of `fn`. */
-export async function asInternal<T>(req: Req, fn: () => Promise<T>): Promise<T> {
-  req.context ??= {}
-  const before = req.context[INTERNAL]
-  req.context[INTERNAL] = true
-  try {
-    return await fn()
-  } finally {
-    req.context[INTERNAL] = before
-  }
+/**
+ * Run `fn` with a copy of the request whose own context marks writes as Restock's. The copy shares the
+ * transaction; the caller's request and context are never changed, so other work on the same request is unaffected.
+ */
+export async function asInternal<T>(req: Req, fn: (req: Req) => Promise<T>): Promise<T> {
+  const own = isolateObjectProperty(req as PayloadRequest, 'context') as Req
+  own.context = { ...req.context, [INTERNAL]: true }
+  return fn(own)
 }
 
 /** Does this access function allow the person this document? A query result must match it. */
