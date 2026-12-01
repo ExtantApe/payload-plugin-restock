@@ -1,5 +1,5 @@
 export { restockPlugin } from './plugin.js'
-export { RestockError } from './util.js'
+export { RestockError, TRUSTED as RESTOCK_TRUSTED } from './util.js'
 export type { CartStatus, ID, NeedsFunction, OrderMethod, OrderStatus, RestockPluginOptions, TrackShipment } from './types.js'
 export { draftOrders, kittingNeeds, packsFor, pickItem, type DraftResult, type SupplyNeed } from './draft.js'
 export { csvField, orderOutputs, type OrderOutputs, type OutputLine } from './outputs.js'

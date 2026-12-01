@@ -1,7 +1,10 @@
-import type { CollectionAfterChangeHook, CollectionBeforeChangeHook, CollectionBeforeDeleteHook, CollectionConfig, CollectionSlug, Field, PayloadRequest } from 'payload'
+import { baseIDField } from 'payload'
+import type { CollectionAfterChangeHook, CollectionBeforeChangeHook, CollectionBeforeDeleteHook, CollectionConfig, CollectionSlug, Field, PayloadRequest, SanitizedCollectionConfig } from 'payload'
+
+import { docToCheck, matchesDoc, strict, type DocCheck, type DocField } from './access.js'
 
 import type { ResolvedRestock } from './types.js'
-import { allows, asInternal, idOf, INTERNAL, num, RestockError, round, sameID, sys, userID, type Doc } from './util.js'
+import { allows, asInternal, idOf, INTERNAL, num, RestockError, round, sameID, sys, TRUSTED, userID, type Doc } from './util.js'
 
 const ORDER_METHODS = [
   { label: 'Quick-order page (paste model numbers)', value: 'quick-order' },
@@ -54,12 +57,222 @@ export const orderingFields = (): Field[] => [
   },
 ]
 
+/** Is this request from a signed-in person in the users collection, outside Restock's own and trusted writes? */
+const personWrite = (o: ResolvedRestock, req: PayloadRequest) =>
+  Boolean(req.user && req.user.collection === o.userSlug && !req.context?.[INTERNAL] && req.context?.[TRUSTED] !== true)
+
+/**
+ * Restock's collections read the host's access strictly. Reads and deletes apply a query answer as Payload does.
+ * A create or update allowed by a query is checked against the document by `inScope` before it's written, and that
+ * check applies to a signed-in person from the users collection, so for any other requester a query answer is a no.
+ */
+function strictAccess(o: ResolvedRestock): NonNullable<CollectionConfig['access']> {
+  const write = async (args: { req: PayloadRequest }) => {
+    const answer = await strict(() => o.manage)(args)
+    if (answer === true || answer === false) return answer
+    return personWrite(o, args.req) ? answer : false
+  }
+  return { read: strict(() => o.read), create: write as never, update: write as never, delete: strict(() => o.manage) }
+}
+
+type AnyField = Record<string, unknown>
+
+/** The hook Payload gives every array row and block its `id` with. It only fills in that row's own ID. */
+const rowID = baseIDField.hooks?.beforeChange?.[0]
+
+/** Field types the walk below knows how to read. Any other type means the check can't see what will be stored. */
+const KNOWN_TYPES = new Set([
+  'array',
+  'blocks',
+  'checkbox',
+  'code',
+  'collapsible',
+  'date',
+  'email',
+  'group',
+  'join',
+  'json',
+  'number',
+  'point',
+  'radio',
+  'relationship',
+  'richText',
+  'row',
+  'select',
+  'tabs',
+  'text',
+  'textarea',
+  'ui',
+  'upload',
+])
+
+const list = (v: unknown): unknown[] | null => (v === undefined ? [] : Array.isArray(v) ? v : null)
+const obj = (v: unknown): v is AnyField => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/** Has this field, tab or block a beforeChange hook of its own, other than Payload's row ID? */
+const ownHook = (f: AnyField): boolean => {
+  if (f.hooks === undefined) return false
+  if (!obj(f.hooks)) return true
+  const hooks = list(f.hooks.beforeChange)
+  return hooks === null || hooks.some((h) => h !== rowID)
+}
+
+/**
+ * Can anything in these fields change a value after `inScope` has checked it? Every field, tab and block is
+ * walked, block references included, and every block in the config too when any blocks field exists (Payload
+ * finds a row's block by its type in the config first). True for a beforeChange hook of a field's own, a rich
+ * text editor with beforeChange hooks, a block reference that can't be found, or anything the walk doesn't
+ * recognize. Callers refuse a query answer when it's true.
+ *
+ * Each block is walked once. A block that holds itself, directly or through other blocks, is already being walked
+ * when it comes round again, and that first walk reads every field it has, so the repeat adds nothing. Blocks are
+ * told apart by the block object itself, so two different blocks with the same slug are each walked.
+ */
+export function valuesMayChange(fields: unknown, configBlocks: unknown): boolean {
+  const all = list(configBlocks)
+  if (all === null || !all.every(obj)) return true
+  const bySlug = new Map(all.map((b) => [b.slug, b]))
+  let anyBlocks = false
+  const seen = new Set<AnyField>()
+  const walkBlock = (b: unknown): boolean => {
+    const block = typeof b === 'string' ? bySlug.get(b) : b
+    if (!obj(block)) return true
+    if (seen.has(block)) return false
+    seen.add(block)
+    return ownHook(block) || walk(block.fields)
+  }
+  const walk = (fs: unknown): boolean => {
+    const items = list(fs)
+    if (items === null) return true
+    for (const f of items) {
+      if (!obj(f) || typeof f.type !== 'string' || !KNOWN_TYPES.has(f.type) || ownHook(f)) return true
+      if (f.type === 'richText') {
+        const editor = f.editor
+        if (editor !== undefined && !obj(editor)) return true
+        if (obj(editor) && editor.hooks !== undefined && (!obj(editor.hooks) || (list(editor.hooks.beforeChange) ?? [null]).length > 0)) return true
+      }
+      if (f.fields !== undefined && walk(f.fields)) return true
+      if (f.type === 'tabs') {
+        const tabs = list(f.tabs)
+        if (tabs === null || tabs.some((t) => !obj(t) || ownHook(t) || walk(t.fields))) return true
+      }
+      if (f.type === 'blocks') {
+        anyBlocks = true
+        const blocks = list(f.blocks)
+        const refs = list(f.blockReferences)
+        if (blocks === null || refs === null || blocks.some(walkBlock) || refs.some(walkBlock)) return true
+      }
+    }
+    return false
+  }
+  if (walk(fields)) return true
+  return anyBlocks && all.some(walkBlock)
+}
+
+/** Marks Restock's write check, so a startup check can tell whether it runs last. */
+const WRITE_CHECK = Symbol.for('restock.writeCheck')
+
+/**
+ * Why a query answer from `manage` can never allow a person's write on this collection, or null when it can: the
+ * write check must be the last collection beforeChange hook, and nothing may change values after it.
+ */
+export function queryWritesRefused(collection: { hooks?: { beforeChange?: unknown[] }; fields?: unknown }, configBlocks: unknown): string | null {
+  const last = collection.hooks?.beforeChange?.at(-1) as Record<symbol, unknown> | undefined
+  if (!last || last[WRITE_CHECK] !== true) return 'a beforeChange hook runs after Restock’s write check'
+  if (valuesMayChange(collection.fields, configBlocks)) return 'a field, block or editor can change values after Restock’s write check'
+  return null
+}
+
+/**
+ * The top-level fields a write-access query may name, by what the database stores in them. Localized, virtual and
+ * list fields of plain values are left out, as are dates, JSON, groups, arrays, blocks and relationships to more
+ * than one collection, so a query naming them is refused.
+ */
+export function docFields(collection: Pick<SanitizedCollectionConfig, 'slug' | 'flattenedFields'>): Map<string, DocField> {
+  const fields = new Map<string, DocField>([['id', { kind: 'id', to: collection.slug, relation: false }]])
+  for (const f of collection.flattenedFields as unknown as Record<string, unknown>[]) {
+    const name = f.name as string
+    // A name JavaScript objects already carry (`constructor`, `toString` and so on) isn't one the check can read safely.
+    if (typeof name !== 'string' || name === 'id' || name === '__proto__' || name in Object.prototype || f.localized || f.virtual) continue
+    const type = f.type as string
+    if (type === 'relationship' || type === 'upload') {
+      if (typeof f.relationTo === 'string') fields.set(name, { kind: 'id', to: f.relationTo, relation: true, hasMany: f.hasMany === true })
+      continue
+    }
+    if (f.hasMany) continue
+    if (['text', 'textarea', 'email', 'select', 'radio'].includes(type)) fields.set(name, { kind: 'string' })
+    else if (type === 'number') fields.set(name, { kind: 'number' })
+    else if (type === 'checkbox') fields.set(name, { kind: 'boolean' })
+  }
+  return fields
+}
+
+function docCheck(collection: SanitizedCollectionConfig, req: PayloadRequest): DocCheck {
+  const payload = req.payload
+  return {
+    fields: docFields(collection),
+    idType: (slug) => {
+      const custom = payload.collections[slug as CollectionSlug]?.customIDType
+      const type = custom ?? payload.db.defaultIDType
+      if (type !== 'text' && type !== 'number') throw new Error(`restock: ${slug} has IDs of an unknown type`)
+      return type
+    },
+    // Asks the database adapter directly, past any read hooks, inside the write's transaction.
+    storedID: async (slug, id) => {
+      const doc = (await payload.db.findOne({ collection: slug as CollectionSlug, where: { id: { equals: id } }, req })) as Doc | null
+      return doc ? (doc.id as string | number) : undefined
+    },
+    exactText: !(payload.db as { collation?: unknown }).collation,
+  }
+}
+
+/**
+ * The last check before a create or update is written, on all four collections. For a signed-in person from the
+ * users collection, `manage` is asked again: `true` allows, a query must match the document as it will be stored
+ * (`matchesDoc`), and anything else, a query that doesn't match or can't be evaluated included, is refused with a
+ * 403 and nothing is written. A query answer is also refused when the check can't see the final values: when
+ * another collection beforeChange hook runs after it, or when any field, block or editor can change values after it
+ * (`valuesMayChange`), or when the submitted data isn't plain (`docToCheck`). Restock's own writes and writes marked
+ * `context.restockTrusted` are not checked, and neither is server code with no user, which Payload runs with access
+ * overridden.
+ */
+function inScope(o: ResolvedRestock): CollectionBeforeChangeHook {
+  const hook: CollectionBeforeChangeHook = async ({ collection, data, originalDoc, operation, req }) => {
+    if (!personWrite(o, req)) return data
+    const refused = () => new RestockError('scope', operation === 'create' ? 'You can’t add this here.' : 'You can’t make this change here.', 403)
+    const answer = await strict(() => o.manage)({ req, data, id: originalDoc?.id })
+    if (answer === true) return data
+    if (answer === false) throw refused()
+    let match = false
+    try {
+      if (queryWritesRefused(collection, req.payload.config.blocks) !== null) throw new Error('restock: values may change after this check')
+      const check = docCheck(collection, req)
+      // An update stores the submitted values over the stored document, read here past any read hooks.
+      let stored: Doc | null = null
+      if (operation === 'update') {
+        const id = originalDoc?.id
+        const found = id === undefined ? null : ((await req.payload.db.findOne({ collection: collection.slug, where: { id: { equals: id } }, req })) as Doc | null)
+        if (!found || found.id !== id) throw new Error('restock: the stored document can’t be read')
+        stored = found
+      }
+      match = await matchesDoc(answer, docToCheck(data, stored, check.fields.keys()), check)
+    } catch {
+      match = false
+    }
+    if (!match) throw refused()
+    return data
+  }
+  Object.defineProperty(hook, WRITE_CHECK, { value: true })
+  return hook
+}
+
 export function suppliersCollection(o: ResolvedRestock): CollectionConfig {
   return {
     slug: o.suppliers,
     labels: { singular: 'Supplier', plural: 'Suppliers' },
     admin: { group: o.adminGroup, useAsTitle: 'name', defaultColumns: ['name', 'orderMethod', 'email', 'leadTimeDays'] },
-    access: { read: o.read, create: o.manage, update: o.manage, delete: o.manage },
+    access: strictAccess(o),
+    hooks: { beforeChange: [inScope(o)] },
     fields: [
       { name: 'name', type: 'text', required: true, label: 'Name' },
       {
@@ -77,13 +290,18 @@ export function suppliersCollection(o: ResolvedRestock): CollectionConfig {
   }
 }
 
-/** Every link inside one site, on every write path. */
+/**
+ * Every link inside one site, on every write path. A link that doesn't exist and one on another site get the same
+ * answer, which names nothing from the linked document.
+ */
 async function sameScope(req: PayloadRequest, o: ResolvedRestock, scope: unknown, collection: string, id: unknown, what: string) {
   if (!o.scopeField || idOf(id) === null) return
   const doc = (await req.payload.findByID({ collection: collection as CollectionSlug, id: idOf(id)!, ...sys, joins: false, disableErrors: true, req })) as Doc | null
-  if (!doc) throw new RestockError('notFound', `${what} doesn’t exist.`)
-  if (!sameID(doc[o.scopeField], scope)) throw new RestockError('scope', `${what} belongs to another ${o.scopeField}.`)
+  if (!doc || !sameID(doc[o.scopeField], scope)) throw new RestockError('notAvailable', `${what} isn’t available here.`)
 }
+
+/** One answer for an order line whose item is missing, on another site or sold by another supplier. */
+const LINE_UNAVAILABLE = 'An item on this order isn’t available from this supplier here.'
 
 export function itemsCollection(o: ResolvedRestock, kittingItems: string | null): CollectionConfig {
   const beforeChange: CollectionBeforeChangeHook = async ({ data, originalDoc, req }) => {
@@ -107,7 +325,7 @@ export function itemsCollection(o: ResolvedRestock, kittingItems: string | null)
       defaultColumns: ['title', 'supplier', 'packSize', 'price', 'priceSeenOn'],
       description: 'What you buy from each supplier: their item or model number, pack, minimum and price.',
     },
-    access: { read: o.read, create: o.manage, update: o.manage, delete: o.manage },
+    access: strictAccess(o),
     hooks: {
       beforeChange: [
         beforeChange,
@@ -115,6 +333,7 @@ export function itemsCollection(o: ResolvedRestock, kittingItems: string | null)
           data.title = `${data.sku ?? originalDoc?.sku ?? ''}: ${data.name ?? originalDoc?.name ?? ''}`
           return data
         },
+        inScope(o),
       ],
     },
     fields: [
@@ -234,9 +453,8 @@ export function ordersCollection(o: ResolvedRestock): CollectionConfig {
     for (const line of lines) {
       if (idOf(line.item) === null) throw new RestockError('lineItem', 'Choose the item for each line.')
       const item = (await req.payload.findByID({ collection: o.items as CollectionSlug, id: idOf(line.item)!, ...sys, joins: false, disableErrors: true, req })) as Doc | null
-      if (!item) throw new RestockError('lineItem', 'An item on this order no longer exists.')
-      if (!sameID(item.supplier, supplier)) throw new RestockError('lineSupplier', `${item.sku} is sold by another supplier.`)
-      if (o.scopeField && !sameID(item[o.scopeField], scope)) throw new RestockError('scope', `${item.sku} belongs to another ${o.scopeField}.`)
+      // The site is checked before anything else about the item, and every failure gets the same answer.
+      if (!item || (o.scopeField && !sameID(item[o.scopeField], scope)) || !sameID(item.supplier, supplier)) throw new RestockError('lineItem', LINE_UNAVAILABLE)
       const packs = num(line.packs)
       if (packs === null || !Number.isInteger(packs) || packs < 1) throw new RestockError('packs', `Order a whole number of packs of ${item.sku}, 1 or more.`)
       if (line.unitPrice === undefined || line.unitPrice === null) line.unitPrice = num(item.price)
@@ -262,7 +480,7 @@ export function ordersCollection(o: ResolvedRestock): CollectionConfig {
         shipments[i] = { ...sh, trackNote: `Couldn’t start tracking: ${String((error as Error)?.message ?? error).slice(0, 160)}. Mark it delivered by hand.` }
       }
     }
-    await asInternal(req, () => req.payload.update({ collection: o.orders as CollectionSlug, id: doc.id, data: { shipments } as never, ...sys, req }))
+    await asInternal(req, (own) => req.payload.update({ collection: o.orders as CollectionSlug, id: doc.id, data: { shipments } as never, ...sys, req: own }))
     return doc
   }
   const beforeDelete: CollectionBeforeDeleteHook = async ({ id, req }) => {
@@ -280,8 +498,8 @@ export function ordersCollection(o: ResolvedRestock): CollectionConfig {
       description: 'What to buy from one supplier. Restock drafts them; a person checks, approves and places the order. Nothing is ever bought for you.',
     },
     defaultSort: '-updatedAt',
-    access: { read: o.read, create: o.manage, update: o.manage, delete: o.manage },
-    hooks: { beforeChange: [beforeChange], afterChange: [afterChange], beforeDelete: [beforeDelete] },
+    access: strictAccess(o),
+    hooks: { beforeChange: [beforeChange, inScope(o)], afterChange: [afterChange], beforeDelete: [beforeDelete] },
     indexes: [{ fields: o.scopeField ? ['number', o.scopeField] : ['number'], unique: true }],
     fields: [
       { name: 'number', type: 'text', label: 'Order number', admin: { readOnly: true, position: 'sidebar' } },
@@ -465,8 +683,8 @@ export function settingsCollection(o: ResolvedRestock): CollectionConfig {
     slug: o.settings,
     labels: { singular: 'Restock settings', plural: 'Restock settings' },
     admin: { group: o.adminGroup, useAsTitle: 'organizationName', description: 'Who is buying: printed on every purchase order.' },
-    access: { read: o.read, create: o.manage, update: o.manage, delete: o.manage },
-    hooks: { beforeChange: [beforeChange] },
+    access: strictAccess(o),
+    hooks: { beforeChange: [beforeChange, inScope(o)] },
     fields: [
       { name: 'organizationName', type: 'text', required: true, label: 'Organization name', admin: { description: 'As it should appear at the top of a purchase order.' } },
       address('shipTo', 'Ship to'),

@@ -62,3 +62,29 @@ Restock is a general Payload plugin, so it's licensed MIT like the others, now `
 - This repo is public, with limits on CI minutes.
 - No plugin-family tags yet. None are in `package.json` keywords.
 - 2026-11-13: moved to the ExtantApe GitHub organization and the `@extantape` npm scope at the same version. EXTANT APE owns its reusable tools and licenses them to the platform. The earlier package name is deprecated with a pointer here, and GitHub redirects the old repository address.
+
+## 2026-12-01: the write check answers only what it can be sure of (made while building; the owner can change it)
+
+- **The database's answer is the standard.** A query answer allows a write only when the database, running the same query on the saved document, would match it. Where the in-memory check can't be sure of that, it refuses, and the host can answer `true` instead.
+- **Stored form only.** The check converts nothing. Values and operands must already be in the form the database stores, and IDs must be ones the database has, spelled as stored, in negative operators too. Refusing other spellings is simpler and safer than copying each adapter's conversions.
+- **Empty fields follow the databases.** `not_equals` and `exists: false` match an empty field, and `not_in` matches an empty relationship. Where MongoDB and SQL disagree (`not_in` on an empty plain field, `exists` on an empty string or a list), the check refuses.
+- **No later changes.** Restock's hook must be the collection's last `beforeChange` hook, and no field may have its own `beforeChange` hook other than Payload's row IDs, or query answers are refused. A MongoDB `collation` refuses negative text compares.
+- **Checked before the write, not after.** A recheck after the write was considered and not used: a caller's own transaction could catch the error and keep the write.
+- **Restock's own writes** run on a copy of the request with its own context, so the caller's request is never marked as Restock's.
+
+## 2026-12-01, later: the write check reads only plain data, and one answer for what a person can't see (made while building; the owner can change it)
+
+This entry replaces the "No later changes" line above, which was too narrow. The earlier entry stays as it was written.
+
+- **The document checked** is the stored document with the submitted data's own plain values over it, read only for the fields a query can name. Data that isn't plain JSON (special keys such as `__proto__`, getters, class instances, Proxies, functions, symbol keys) refuses a query answer.
+- **No later changes, at any depth.** Restock's hook must be the collection's last `beforeChange` hook. A query answer is refused when any field, tab or block has its own `beforeChange` hook (Payload's row IDs aside), counting blocks reached through `blockReferences` and, once the collection has any blocks field, every block in the config; when a rich text editor has `beforeChange` hooks; and when a field type isn't one of Payload's built-in ones. Anything the walk can't read counts as a hook. A `validate` function that changes data can't be detected, so keeping `validate` read-only is a host rule.
+- **A start-up warning** names each of Restock's collections where a query answer can never allow a person's write, and why, so a host finds out at start-up instead of on the first refused save.
+- **Field names that every JavaScript object has** (`constructor`, `toString` and the like) can't be used in write queries.
+- **One answer for what a person can't see.** A link to a supplier or item that is missing or on another site gets one message, and an order line whose item is missing, on another site or from another supplier gets one message that names nothing from the item.
+- **Marking delivered by hand looks only at the named order,** and answers `not-found` for a number that isn't on it. `markDelivered` takes an optional `order` for the same.
+- **Considered and not built:** checking the final data inside the database adapter's `create` and `updateOne`, just before the write. It would make the check independent of hooks, but it means wrapping the adapter, which is invasive and adapter-specific. It stays an option if the hook rules above prove too limiting.
+
+## 2026-12-01, last: startup never fails on Restock's warning (made while building; the owner can change it)
+
+- **Each block is checked once.** A block that holds itself, directly, through other blocks or through `blockReferences`, is read once, and blocks are told apart by the block itself, so two different blocks sharing a slug are both read.
+- **The start-up warning is advice.** If it can't be worked out, Restock logs one general warning and Payload starts. The write check still refuses what it can't read.

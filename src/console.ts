@@ -38,7 +38,7 @@ export async function recordCart(payload: Payload, orderID: ID, args: { status: 
     if (!order) throw new RestockError('notFound', 'That order doesn’t exist.', 404)
     if (order.status !== 'approved') throw new RestockError('status', `Only approved orders go to a cart; ${order.number} is ${order.status}.`)
     const at = new Date().toISOString()
-    await asInternal(req, () =>
+    await asInternal(req, (own) =>
       payload.update({
         collection: o.orders as CollectionSlug,
         id: order.id,
@@ -49,7 +49,7 @@ export async function recordCart(payload: Payload, orderID: ID, args: { status: 
           history: [...((order.history ?? []) as Doc[]), { at, by: userID(o, req), from: 'approved', to: 'approved', note: `Cart ${args.status}${note ? `: ${note}` : ''}` }],
         } as never,
         ...sys,
-        req,
+        req: own,
       }),
     )
     return { id: order.id as ID, cartStatus: args.status }
