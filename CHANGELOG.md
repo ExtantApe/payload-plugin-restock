@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.2.0 (2026-12-01)
+
+**This is a security release. Update, then check three things: your `manage` access function still answers what you expect for writes, any code that reads Restock's old link error messages now sees the codes `notAvailable` and `lineItem`, and any code that calls `markDelivered` now passes the order.**
+
 - **Restock's collections read access strictly.** Suppliers, supplier items, purchase orders and settings now grant only when `read` or `manage` answers exactly `true` or a well-formed query. A truthy answer such as `1` or `'yes'`, a malformed query, or a throw is a no, as it already was for the endpoints.
 - **Writes are checked before they're saved.** On all four collections, the last `beforeChange` hook asks `manage` again for a signed-in person from `userSlug`. `true` allows the write. A query must match, in memory, the stored document with the submitted data's own plain values over it, and anything else is refused with a 403 before anything is written, with or without transactions. This applies to the Local API with `overrideAccess: true` too when it passes that person as `user`.
 - **A query answer allows a create or update only for a signed-in person from `userSlug`.** With no user, a user from another auth collection, or `context.restockTrusted` set, an access-checked write needs `manage` to answer exactly `true`.
