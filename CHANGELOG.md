@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Docs:** the README now describes the tracking hooks (`tracking.track` and `markDelivered`), notes how the PDF export behaves on serverless hosts, and says the suite also passed against Kitting 0.3.2. No code changed.
+
+Tested: `npm test` with Kitting 0.3.2 installed over the pinned 0.2.1 (70 passed), and the leak check. Not tested: the PDF export on a serverless host, or its time and memory use there.
+
 ## 0.2.0 (2026-12-01)
 
 **This is a security release. Update, then check three things: your `manage` access function still answers what you expect for writes, any code that reads Restock's old link error messages now sees the codes `notAvailable` and `lineItem`, and any code that calls `markDelivered` now passes the order.**
