@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The arrival buttons now read "Received: add supplies" and "Missing or damaged".
+
 - **Docs:** the README now describes the tracking hooks (`tracking.track` and `markDelivered`), notes how the PDF export behaves on serverless hosts, and says the suite also passed against Kitting 0.3.2. No code changed.
 
 Tested: `npm test` with Kitting 0.3.2 installed over the pinned 0.2.1 (70 passed), and the leak check. Not tested: the PDF export on a serverless host, or its time and memory use there.

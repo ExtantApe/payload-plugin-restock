@@ -113,7 +113,7 @@ export async function linesNeedingLots(payload: Payload, orderID: ID, req: Req =
 }
 
 /**
- * "Yes, I received this package": everything still to come, in one go, recorded as this person's
+ * "Received: add supplies": everything still to come, in one go, recorded as this person's
  * receipt. Refused when any line needs a lot and use-by: those go through the receive form.
  */
 export async function receiveInFull(payload: Payload, orderID: ID, options: { req?: Req; note?: string } = {}): Promise<ReceiveResult> {
