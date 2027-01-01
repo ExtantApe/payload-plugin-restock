@@ -7,8 +7,8 @@ import { ReceiveForm } from './ReceiveForm.js'
 type Line = { index: number; sku: string; name: string; left: number; packName: string; lots: boolean; expiryOptional?: boolean }
 
 /**
- * "Yes, I received this package": one click adds exactly what's still to come, recorded as this
- * person's receipt. "Something's missing or damaged" opens the receive form, filled in to edit.
+ * "Received: add supplies": one click adds exactly what's still to come, recorded as this
+ * person's receipt. "Missing or damaged" opens the receive form, filled in to edit.
  * With lot-tracked supplies, the form comes first: lot and use-by are needed.
  */
 export function ConfirmArrival({ order, number, lines, apiRoute }: { order: string; number: string; lines: Line[]; apiRoute: string }) {
@@ -51,10 +51,10 @@ export function ConfirmArrival({ order, number, lines, apiRoute }: { order: stri
         ))}
       </ul>
       <button type="button" className="btn btn--style-primary" style={{ margin: '0 8px 0 0' }} disabled={busy} onClick={() => void all()}>
-        {busy ? 'Adding…' : 'Yes, I received this package: add the supplies'}
+        {busy ? 'Adding…' : 'Received: add supplies'}
       </button>
       <button type="button" className="btn btn--style-secondary" style={{ margin: 0 }} disabled={busy} onClick={() => setMode('form')}>
-        Something’s missing or damaged
+        Missing or damaged
       </button>
       {result ? (
         <p role={result.ok ? 'status' : 'alert'} style={{ margin: '8px 0 0', fontWeight: 600 }}>
