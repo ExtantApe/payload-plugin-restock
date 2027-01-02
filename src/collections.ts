@@ -425,7 +425,11 @@ export function ordersCollection(o: ResolvedRestock): CollectionConfig {
       }
       // Lines change only while it's a draft. Receiving and cart status change through Restock.
       if (operation === 'update' && from !== 'draft') data.lines = originalDoc?.lines
-      for (const f of ['received', 'cartStatus', 'cartNote', 'cartAt', 'history', 'number']) if (operation === 'update') data[f] = originalDoc?.[f]
+      for (const f of ['received', 'cartStatus', 'cartNote', 'cartAt', 'history', 'number', 'orderedAt', 'orderedBy']) if (operation === 'update') data[f] = originalDoc?.[f]
+      if (operation === 'create') for (const f of ['orderedAt', 'orderedBy']) delete data[f]
+      // Received packs are recorded only by receiving: each line keeps its stored count, and a new line starts at 0.
+      const stored = new Map(((originalDoc?.lines ?? []) as Doc[]).map((l) => [String(l.id), num(l.receivedPacks) ?? 0]))
+      for (const line of (data.lines ?? []) as Doc[]) line.receivedPacks = operation === 'update' && line.id != null ? (stored.get(String(line.id)) ?? 0) : 0
     }
     if (!internal) applyShipmentRules(o, data, originalDoc, to, req)
     data.status = to

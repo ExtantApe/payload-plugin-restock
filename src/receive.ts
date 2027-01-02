@@ -30,12 +30,22 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
   const o = restockOf(payload)
   if (!lines.length) throw new RestockError('noLines', 'Say what arrived.')
   return transaction(payload, options.req, async (req) => {
-    const order = (await payload.findByID({ collection: o.orders as CollectionSlug, id: orderID, ...sys, joins: false, disableErrors: true, req })) as Doc | null
-    if (!order) throw new RestockError('notFound', 'That order doesn’t exist.', 404)
-    if (!RECEIVABLE.includes(order.status)) throw new RestockError('status', `Only ordered orders can be received; ${order.number} is ${order.status}.`)
+    const read = async () => (await payload.findByID({ collection: o.orders as CollectionSlug, id: orderID, ...sys, joins: false, disableErrors: true, req })) as Doc | null
+    const receivable = (order: Doc | null): Doc => {
+      if (!order) throw new RestockError('notFound', 'That order doesn’t exist.', 404)
+      if (!RECEIVABLE.includes(order.status)) throw new RestockError('status', `Only ordered orders can be received; ${order.number} is ${order.status}.`)
+      return order
+    }
+    // Claim the order before reading what's left, and again when recording the new counts, so two receipts of one
+    // order can't both count the same packs.
+    const claimedAt = await claim(payload, o.orders, receivable(await read()), req)
+    const order = receivable(await read())
+    if (claimedAt) order.updatedAt = claimedAt
     const orderLines: Doc[] = ((order.lines ?? []) as Doc[]).map((l) => ({ ...l, item: idOf(l.item), receivedPacks: num(l.receivedPacks) ?? 0 }))
     const kitting = o.kitting ? (payload.config.custom?.kitting as { movements: string; items: string } | undefined) : undefined
     const result: ReceiveResult = { status: 'received', received: [] }
+    // Every line is checked before anything is written, so a refused line leaves no stock behind even without transactions.
+    const movements: Doc[] = []
     for (const r of lines) {
       const index = r.line ?? orderLines.findIndex((l) => String(l.item) === String(r.item))
       const line = orderLines[index]
@@ -57,26 +67,24 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
           if (!r.expiresOn && !(num(s.shelfLifeDays) !== null)) throw new RestockError('expiryRequired', `${item.sku}: give the use-by date printed on what arrived.`)
         }
         const quantity = round(r.packs * ((num(item.packSize) ?? 1) || 1))
-        // Through Kitting's own movements: its access check (for a signed-in person), lots and alerts apply.
-        await payload.create({
-          collection: kitting.movements as CollectionSlug,
-          data: {
-            item: supply,
-            kind: 'received',
-            quantity,
-            unit: s.unit,
-            lotNumber: r.lotNumber || undefined,
-            expiresOn: r.expiresOn || undefined,
-            reference: [order.number, order.orderReference].filter(Boolean).join(' / '),
-            reason: `Received on ${order.number} (${r.packs} × ${item.sku})`,
-          } as never,
-          ...sys,
-          req,
+        movements.push({
+          item: supply,
+          kind: 'received',
+          quantity,
+          unit: s.unit,
+          lotNumber: r.lotNumber || undefined,
+          expiresOn: r.expiresOn || undefined,
+          reference: [order.number, order.orderReference].filter(Boolean).join(' / '),
+          reason: `Received on ${order.number} (${r.packs} × ${item.sku})`,
         })
         stock = { item: supply, quantity, unit: String(s.unit) }
       }
       result.received.push({ sku: String(item.sku), packs: r.packs, stock })
     }
+    // Through Kitting's own movements: its access check (for a signed-in person), lots and alerts apply.
+    // A copy: the database adapter converts what it writes in place.
+    await claim(payload, o.orders, order, req, { lines: structuredClone(orderLines) })
+    for (const data of movements) await payload.create({ collection: kitting!.movements as CollectionSlug, data: data as never, ...sys, req })
     const done = orderLines.every((l) => l.receivedPacks >= (num(l.packs) ?? 0))
     result.status = done ? 'received' : 'partly-received'
     const by = userID(o, req)
@@ -129,4 +137,32 @@ export async function receiveInFull(payload: Payload, orderID: ID, options: { re
     if (!lines.length) throw new RestockError('nothingLeft', `Everything on ${order.number} has already been received.`)
     return receiveOrder(payload, orderID, lines, { req, note: options.note ?? 'Received in full' })
   })
+}
+
+/**
+ * Claim an order for this receipt: a write that succeeds only while the order is as it was read, and returns the
+ * order's new `updatedAt`. A receipt that loses the claim is refused, and the person can try again once the other one
+ * is saved.
+ */
+async function claim(payload: Payload, collection: string, order: Doc, req: Req, data: Doc = {}): Promise<string | null> {
+  const busy = () => new RestockError('busy', `${order.number} was just changed by someone else. Check it and try again.`, 409)
+  const seen = typeof order.updatedAt === 'string' || order.updatedAt instanceof Date ? new Date(order.updatedAt) : null
+  // A collection without timestamps has nothing to claim on; it keeps working as before.
+  if (!seen || Number.isNaN(seen.getTime())) return null
+  const stamp = new Date(Math.max(Date.now(), seen.getTime() + 1)).toISOString()
+  let claimed: unknown
+  try {
+    claimed = await payload.db.updateOne({
+      collection: collection as CollectionSlug,
+      where: { and: [{ id: { equals: order.id } }, { updatedAt: { equals: seen.toISOString() } }] },
+      data: { ...data, updatedAt: stamp },
+      req,
+    })
+  } catch (error) {
+    // Another transaction wrote the order first (MongoDB's write conflict).
+    if ((error as { code?: number })?.code === 112 || (error as { errorLabels?: string[] })?.errorLabels?.includes?.('TransientTransactionError')) throw busy()
+    throw error
+  }
+  if (!claimed) throw busy()
+  return stamp
 }

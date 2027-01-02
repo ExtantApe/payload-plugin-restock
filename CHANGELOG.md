@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2027-01-01)
+
+- **Receiving checks every line before it writes anything.** A receipt with any refused line (too many packs, a missing lot number, a line that isn't on the order) now adds no stock at all, on databases with or without transactions.
+- **Each receipt claims the order before it counts what's left.** When two receipts of the same order arrive at once, one is recorded and the other is refused with the new code `busy` (409), so stock is added once. The claim uses the order's `updatedAt`; a purchase orders collection with timestamps turned off receives as before, without the claim.
+- **Received counts and who placed an order are set only by Restock.** A create or update keeps each line's stored received count (0 for a new line) whatever was sent, and keeps `orderedAt` and `orderedBy` as recorded when the order was placed.
+
+Also shipping in this release, from Unreleased, with no host action: the arrival buttons now read "Received: add supplies" and "Missing or damaged"; the README now describes the tracking hooks (`tracking.track` and `markDelivered`), notes how the PDF export behaves on serverless hosts, and says the suite also passed against Kitting 0.3.2. That docs entry was tested with `npm test` with Kitting 0.3.2 installed over the pinned 0.2.1 (70 passed) and the leak check; the PDF export on a serverless host wasn't tested.
+
+What hosts need to do: nothing, unless code matches on error codes, in which case it may now see `busy` from receiving.
+
+Tested: 76 tests (6 added in `test/receive-integrity.test.ts`, on a standalone MongoDB with Kitting 0.2.1), run one file at a time, plus `tsc --noEmit`, the build and the leak check. The 4 new tests for these fixes failed before the change and pass after. Not tested: two receipts at once on a MongoDB replica set, Postgres or SQLite (the claim relies on each adapter's conditional `updateOne`, reasoned from code only for MongoDB), a Kitting write that fails partway through a receipt on a database without transactions (earlier movements in that receipt would stay), the REST endpoint and admin UI, and a real site.
 
 - The arrival buttons now read "Received: add supplies" and "Missing or damaged".
 
