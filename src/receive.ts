@@ -36,11 +36,7 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
       if (!RECEIVABLE.includes(order.status)) throw new RestockError('status', `Only ordered orders can be received; ${order.number} is ${order.status}.`)
       return order
     }
-    // Claim the order before reading what's left, and again when recording the new counts, so two receipts of one
-    // order can't both count the same packs.
-    const claimedAt = await claim(payload, o.orders, receivable(await read()), req)
     const order = receivable(await read())
-    if (claimedAt) order.updatedAt = claimedAt
     const orderLines: Doc[] = ((order.lines ?? []) as Doc[]).map((l) => ({ ...l, item: idOf(l.item), receivedPacks: num(l.receivedPacks) ?? 0 }))
     const kitting = o.kitting ? (payload.config.custom?.kitting as { movements: string; items: string } | undefined) : undefined
     const result: ReceiveResult = { status: 'received', received: [] }
@@ -82,23 +78,22 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
       }
       result.received.push({ sku: String(item.sku), packs: r.packs, stock })
     }
-    // Through Kitting's own movements: its access check (for a signed-in person), lots and alerts apply.
-    // A copy: the database adapter converts what it writes in place.
-    const claimedAgain = await claim(payload, o.orders, order, req, { lines: structuredClone(orderLines) })
-    const added = [...before]
+    // Every check passed. Claim the order, so a second receipt that read the same counts is refused, then make sure
+    // the counts are still the ones checked.
+    const claimedAt = await claim(payload, o.orders, order, req)
+    if (claimedAt) {
+      const now = await read()
+      const counts = (d: Doc | null) => ((d?.lines ?? []) as Doc[]).map((l) => num(l.receivedPacks) ?? 0).join(',')
+      if (now?.status !== order.status || counts(now) !== before.join(',')) throw busy(order)
+    }
+    // Through Kitting's own movements: its access check (for a signed-in person), lots and alerts apply. The counts
+    // are written after them, so an order is never counted as received without its stock.
     try {
-      for (const m of movements) {
-        await payload.create({ collection: kitting!.movements as CollectionSlug, data: m.data as never, ...sys, req })
-        added[m.index]! += m.packs
-      }
+      for (const m of movements) await payload.create({ collection: kitting!.movements as CollectionSlug, data: m.data as never, ...sys, req })
     } catch (error) {
-      // Without a transaction, put the counts back to what was really added, so the order matches the stock and the
-      // rest can be received again. A transaction undoes everything by itself.
-      // Payload may leave a pending `transactionID` that resolves to nothing when the database has no transactions.
-      if (!(await req.transactionID) && claimedAgain) {
-        const lines = structuredClone(orderLines.map((l, i) => ({ ...l, receivedPacks: added[i] })))
-        await claim(payload, o.orders, { ...order, updatedAt: claimedAgain }, req, { lines }).catch(() => undefined)
-      }
+      // A transaction undoes everything by itself. Without one (Payload may leave a pending `transactionID` that
+      // resolves to nothing), put the order's `updatedAt` back, as long as nothing else has changed it since.
+      if (!(await req.transactionID) && claimedAt) await claim(payload, o.orders, { ...order, updatedAt: claimedAt }, req, order.updatedAt).catch(() => undefined)
       throw error
     }
     const done = orderLines.every((l) => l.receivedPacks >= (num(l.packs) ?? 0))
@@ -155,30 +150,30 @@ export async function receiveInFull(payload: Payload, orderID: ID, options: { re
   })
 }
 
+const busy = (order: Doc) => new RestockError('busy', `${order.number} was just changed by someone else. Check it and try again.`, 409)
+
 /**
- * Claim an order for this receipt: a write that succeeds only while the order is as it was read, and returns the
- * order's new `updatedAt`. A receipt that loses the claim is refused, and the person can try again once the other one
- * is saved.
+ * Claim an order for this receipt: a write of `updatedAt` alone that succeeds only while the order is as it was read.
+ * Returns the new `updatedAt`. A receipt that loses the claim is refused, and the person can try again.
  */
-async function claim(payload: Payload, collection: string, order: Doc, req: Req, data: Doc = {}): Promise<string | null> {
-  const busy = () => new RestockError('busy', `${order.number} was just changed by someone else. Check it and try again.`, 409)
+async function claim(payload: Payload, collection: string, order: Doc, req: Req, to?: unknown): Promise<string | null> {
   const seen = typeof order.updatedAt === 'string' || order.updatedAt instanceof Date ? new Date(order.updatedAt) : null
   // A collection without timestamps has nothing to claim on; it keeps working as before.
   if (!seen || Number.isNaN(seen.getTime())) return null
-  const stamp = new Date(Math.max(Date.now(), seen.getTime() + 1)).toISOString()
+  const stamp = to === undefined ? new Date(Math.max(Date.now(), seen.getTime() + 1)).toISOString() : new Date(to as string).toISOString()
   let claimed: unknown
   try {
     claimed = await payload.db.updateOne({
       collection: collection as CollectionSlug,
       where: { and: [{ id: { equals: order.id } }, { updatedAt: { equals: seen.toISOString() } }] },
-      data: { ...data, updatedAt: stamp },
+      data: { updatedAt: stamp },
       req,
     })
   } catch (error) {
     // Another transaction wrote the order first (MongoDB's write conflict).
-    if ((error as { code?: number })?.code === 112 || (error as { errorLabels?: string[] })?.errorLabels?.includes?.('TransientTransactionError')) throw busy()
+    if ((error as { code?: number })?.code === 112 || (error as { errorLabels?: string[] })?.errorLabels?.includes?.('TransientTransactionError')) throw busy(order)
     throw error
   }
-  if (!claimed) throw busy()
+  if (!claimed) throw busy(order)
   return stamp
 }

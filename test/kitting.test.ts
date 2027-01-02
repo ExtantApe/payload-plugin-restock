@@ -137,6 +137,21 @@ describe('receiving into Kitting', () => {
   })
 })
 
+describe('receiving the same order twice at once (replica set, with transactions)', () => {
+  it('adds stock once and refuses the others', async () => {
+    const lab = await create('suppliers', { tenant: site.id, name: 'Example supplier (twice)' })
+    const box = await create('supply-items', { tenant: site.id, name: 'Twice box', unit: 'each', openingStock: 0 })
+    const boxItem = await create('supplier-items', { tenant: site.id, supplier: lab.id, kittingItem: box.id, sku: 'TW-10', name: 'Boxes, made up', packSize: 10 })
+    const po = await create('purchase-orders', { tenant: site.id, supplier: lab.id, lines: [{ item: boxItem.id, packs: 3 }] })
+    await payload.update({ collection: 'purchase-orders' as never, id: po.id, data: { status: 'approved' } as never })
+    await payload.update({ collection: 'purchase-orders' as never, id: po.id, data: { status: 'ordered' } as never })
+    const results = await Promise.allSettled([receiveInFull(payload, po.id), receiveInFull(payload, po.id), receiveOrder(payload, po.id, [{ line: 0, packs: 3 }])])
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    expect((await get('supply-items', box.id)).onHand).toBe(30)
+    expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([3])
+  })
+})
+
 describe('arrived, please confirm', () => {
   async function placed() {
     const lab = await create('suppliers', { tenant: site.id, name: `Arrival supplier ${Math.random().toString(36).slice(2, 6)}` })

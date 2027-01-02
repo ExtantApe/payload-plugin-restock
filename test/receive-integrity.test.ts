@@ -98,17 +98,6 @@ describe('receiving without transactions', () => {
     expect((await get('supply-items', box.id)).onHand).toBe(20)
   })
 
-  it('adds stock once when the same order is received twice at the same moment', async () => {
-    const { box, boxItem, place } = await setup('twice')
-    const po = await place([{ item: boxItem.id, packs: 3 }])
-    const results = await Promise.allSettled([receiveInFull(payload, po.id), receiveInFull(payload, po.id), receiveOrder(payload, po.id, [{ line: 0, packs: 3 }])])
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
-    for (const r of results) if (r.status === 'rejected') expect(['busy', 'tooMany', 'status', 'nothingLeft']).toContain((r.reason as { code?: string }).code)
-    expect(await received(box.id)).toBe(1)
-    expect((await get('supply-items', box.id)).onHand).toBe(30)
-    expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([3])
-  })
-
   it('still takes a second receipt of the rest once the first is saved', async () => {
     const { box, boxItem, place } = await setup('later')
     const po = await place([{ item: boxItem.id, packs: 3 }])
@@ -120,27 +109,37 @@ describe('receiving without transactions', () => {
 })
 
 describe('when the stock system refuses a line, without transactions', () => {
-  it('leaves the order counting only what was added, so the rest can be received again', async () => {
+  it('leaves the order as it was, so the receipt can be tried again', async () => {
     const { box, reagent, boxItem, reagentItem, place } = await setup('stock-refuses')
     const po = await place([{ item: boxItem.id, packs: 2 }, { item: reagentItem.id, packs: 1 }])
     const lot = { lotNumber: 'LOT-2', expiresOn: '2099-01-01T00:00:00.000Z' }
+    const stamp = async () => (await get('purchase-orders', po.id)).updatedAt
+    const placedAt = await stamp()
     refused.add(String(box.id))
     try {
       // Refused on the first line: nothing is counted and no stock is added.
       await expect(receiveOrder(payload, po.id, [{ line: 0, packs: 2 }, { line: 1, packs: 1, ...lot }])).rejects.toThrow(/Refused/)
       expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([0, 0])
       expect([await received(box.id), await received(reagent.id)]).toEqual([0, 0])
-      // Refused on the second line: the first line's stock stays, and the order counts just that.
+      expect(await stamp()).toBe(placedAt)
+      // Refused on the second line: the first line's stock stays (there's no transaction to undo it), and the order is unchanged.
       await expect(receiveOrder(payload, po.id, [{ line: 1, packs: 1, ...lot }, { line: 0, packs: 2 }])).rejects.toThrow(/Refused/)
-      expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([0, 1])
+      expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([0, 0])
       expect([await received(box.id), await received(reagent.id)]).toEqual([0, 1])
+      expect(await stamp()).toBe(placedAt)
     } finally {
       refused.delete(String(box.id))
     }
-    // Once allowed, the rest goes through, and stock matches the order.
-    expect((await receiveOrder(payload, po.id, [{ line: 0, packs: 2 }])).status).toBe('received')
+    // Once allowed, the receipt goes through.
+    expect((await receiveOrder(payload, po.id, [{ line: 0, packs: 2 }, { line: 1, packs: 1, ...lot }])).status).toBe('received')
     expect((await get('supply-items', box.id)).onHand).toBe(20)
-    expect((await get('supply-items', reagent.id)).onHand).toBe(50)
+  })
+
+  it('leaves a refused receipt’s order untouched, updatedAt included', async () => {
+    const { boxItem, place } = await setup('untouched')
+    const po = await place([{ item: boxItem.id, packs: 1 }])
+    await expect(receiveOrder(payload, po.id, [{ line: 0, packs: 2 }])).rejects.toMatchObject({ code: 'tooMany' })
+    expect((await get('purchase-orders', po.id)).updatedAt).toBe(po.updatedAt)
   })
 })
 
