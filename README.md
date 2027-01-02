@@ -40,7 +40,7 @@ Restock never buys anything and never stores passwords or card numbers. It draft
   - **More than ordered** is refused.
   - **Status:** the order becomes partly received or received, with who and when in its history.
   - **With Kitting:** each line linked to a supply adds stock through Kitting's own movements, converted from packs to the supply's unit and referenced with the order number. So Kitting's access check, lots and alerts all apply.
-  - **All or nothing:** a receipt that's refused writes nothing.
+  - **All or nothing with transactions:** a refused receipt writes nothing. Without database transactions, stock already added stays if Kitting refuses or fails partway through.
 - **Shipments and arrivals.** Once an order is placed, staff add its tracking numbers, one per parcel (a supplier may split an order). They show on the order page, the PDF and the JSON.
   - **Tracking:** with `tracking: { track }`, Restock asks your tracking service to follow each new number. When it says delivered, your app calls `markDelivered(payload, { trackerId, scope })`. Without a service, staff mark a parcel delivered by hand, on an order they may manage, and only that order's shipments are looked at.
   - **A delivery never adds stock.** It puts the order on **Arrived, please confirm**, on the Restock overview (`/admin/restock`) and at the top of Kitting's Today. With `notify`, staff get one email per delivered parcel.
