@@ -1,12 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 (2027-01-01)
 
-- The arrival buttons now read "Received: add supplies" and "Missing or damaged".
+- **Receiving checks every line before it writes anything.** A receipt with any refused line (too many packs, a missing lot number, a line that isn't on the order) now adds no stock at all, on databases with or without transactions.
+- **Each receipt claims the order before it adds stock.** It writes the new received counts only if the order's `updatedAt` is unchanged since it was read, then adds the stock. When two receipts of the same order arrive at once, one is recorded and the others are refused with the new code `busy` (409), with or without transactions. A purchase orders collection with timestamps turned off receives as before, without the claim.
+- **A refused receipt leaves the order as it was,** `updatedAt` included.
+- **Without transactions, the order counts only the stock that was added.** If Kitting refuses or fails partway through a receipt, the stock already added stays and the order counts just those packs, so the rest can be received again. If the order was changed in the meantime, or the server process stops partway through, the order can count packs whose stock wasn't added. With transactions, a refused receipt writes nothing.
+- **Localized fields on order lines are kept.** The counts are written with the lines as the database stores them, every locale included.
+- **Received counts and who placed an order are set only by Restock.** A create or update keeps each line's stored received count (0 for a new line) whatever was sent, and keeps `orderedAt` and `orderedBy` as recorded when the order was placed.
 
-- **Docs:** the README now describes the tracking hooks (`tracking.track` and `markDelivered`), notes how the PDF export behaves on serverless hosts, and says the suite also passed against Kitting 0.3.2. No code changed.
+Also shipping in this release, from Unreleased, with no host action: the arrival buttons now read "Received: add supplies" and "Missing or damaged"; the README now describes the tracking hooks (`tracking.track` and `markDelivered`), notes how the PDF export behaves on serverless hosts, and says the suite also passed against Kitting 0.3.2. That docs entry was tested with `npm test` with Kitting 0.3.2 installed over the pinned 0.2.1 (70 passed) and the leak check; the PDF export on a serverless host wasn't tested.
 
-Tested: `npm test` with Kitting 0.3.2 installed over the pinned 0.2.1 (70 passed), and the leak check. Not tested: the PDF export on a serverless host, or its time and memory use there.
+What hosts need to do: nothing, unless code matches on error codes, in which case it may now see `busy` from receiving.
+
+Tested: 80 tests (10 added: 8 in `test/receive-integrity.test.ts` on a standalone MongoDB with Kitting 0.2.1, including three receipts of one order at once, 1 in `test/receive-localized.test.ts` with a localized line note, and 1 in `test/kitting.test.ts` receiving one order three times at once on a replica set), run one file at a time, plus `tsc --noEmit`, the build and the leak check. The tests for refused lines, receipts at once without transactions, received counts and who placed an order failed on 0.2.0's code; the tests for `updatedAt` and the localized note failed on an earlier draft of this fix. The replica-set test also passes on 0.2.0's code. Kitting refusing a line is stood in for by a test hook on its movements collection. Not tested: two receipts at once on Postgres or SQLite (the claim relies on each adapter's conditional `updateOne`, reasoned from code only for MongoDB), Kitting's own access rules refusing a line (the test uses a stand-in hook), localized fields on SQL databases, a server process stopping partway through a receipt, the REST endpoint and admin UI, and a real site.
 
 ## 0.2.0 (2026-12-01)
 
