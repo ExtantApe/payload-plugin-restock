@@ -14,6 +14,21 @@ let mongo: MongoMemoryServer
 let site: Doc, buyer: Doc, other: Doc
 const tenantField: Field = { name: 'tenant', type: 'relationship', relationTo: 'tenants', required: true }
 const withTenant = (c: CollectionConfig): CollectionConfig => ({ ...c, fields: [tenantField, ...c.fields] })
+// Stands in for Kitting refusing a movement (its own rules differ from Restock's): supplies listed here are refused.
+const refused = new Set<string>()
+const refusing = (c: CollectionConfig): CollectionConfig => ({
+  ...withTenant(c),
+  hooks: {
+    ...c.hooks,
+    beforeChange: [
+      ({ data }) => {
+        if (refused.has(String(data.item))) throw new Error('Refused by the stock system.')
+        return data
+      },
+      ...(c.hooks?.beforeChange ?? []),
+    ],
+  },
+})
 const create = (collection: string, data: Doc, extra: Doc = {}) => payload.create({ collection: collection as never, data: data as never, depth: 0, ...extra }) as Promise<Doc>
 const update = (collection: string, id: unknown, data: Doc, extra: Doc = {}) => payload.update({ collection: collection as never, id: id as string, data: data as never, depth: 0, ...extra }) as Promise<Doc>
 const get = (collection: string, id: unknown) => payload.findByID({ collection: collection as never, id: id as string, depth: 0 }) as Promise<Doc>
@@ -33,7 +48,7 @@ beforeAll(async () => {
       plugins: [
         kittingPlugin({
           scopeField: 'tenant',
-          overrides: { items: withTenant, suppliers: withTenant, movements: withTenant, recipes: withTenant, lots: withTenant, units: withTenant, requests: withTenant, boxes: withTenant, postage: withTenant, settings: withTenant },
+          overrides: { items: withTenant, suppliers: withTenant, movements: refusing, recipes: withTenant, lots: withTenant, units: withTenant, requests: withTenant, boxes: withTenant, postage: withTenant, settings: withTenant },
         }),
         restockPlugin({ overrides: { items: withTenant, orders: withTenant, settings: withTenant } }),
       ],
@@ -101,6 +116,31 @@ describe('receiving without transactions', () => {
     expect((await receiveInFull(payload, po.id)).status).toBe('received')
     expect((await get('supply-items', box.id)).onHand).toBe(30)
     expect(await received(box.id)).toBe(2)
+  })
+})
+
+describe('when the stock system refuses a line, without transactions', () => {
+  it('leaves the order counting only what was added, so the rest can be received again', async () => {
+    const { box, reagent, boxItem, reagentItem, place } = await setup('stock-refuses')
+    const po = await place([{ item: boxItem.id, packs: 2 }, { item: reagentItem.id, packs: 1 }])
+    const lot = { lotNumber: 'LOT-2', expiresOn: '2099-01-01T00:00:00.000Z' }
+    refused.add(String(box.id))
+    try {
+      // Refused on the first line: nothing is counted and no stock is added.
+      await expect(receiveOrder(payload, po.id, [{ line: 0, packs: 2 }, { line: 1, packs: 1, ...lot }])).rejects.toThrow(/Refused/)
+      expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([0, 0])
+      expect([await received(box.id), await received(reagent.id)]).toEqual([0, 0])
+      // Refused on the second line: the first line's stock stays, and the order counts just that.
+      await expect(receiveOrder(payload, po.id, [{ line: 1, packs: 1, ...lot }, { line: 0, packs: 2 }])).rejects.toThrow(/Refused/)
+      expect((await get('purchase-orders', po.id)).lines.map((l: Doc) => l.receivedPacks)).toEqual([0, 1])
+      expect([await received(box.id), await received(reagent.id)]).toEqual([0, 1])
+    } finally {
+      refused.delete(String(box.id))
+    }
+    // Once allowed, the rest goes through, and stock matches the order.
+    expect((await receiveOrder(payload, po.id, [{ line: 0, packs: 2 }])).status).toBe('received')
+    expect((await get('supply-items', box.id)).onHand).toBe(20)
+    expect((await get('supply-items', reagent.id)).onHand).toBe(50)
   })
 })
 

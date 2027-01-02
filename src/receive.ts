@@ -45,7 +45,8 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
     const kitting = o.kitting ? (payload.config.custom?.kitting as { movements: string; items: string } | undefined) : undefined
     const result: ReceiveResult = { status: 'received', received: [] }
     // Every line is checked before anything is written, so a refused line leaves no stock behind even without transactions.
-    const movements: Doc[] = []
+    const before = orderLines.map((l) => l.receivedPacks as number)
+    const movements: { data: Doc; index: number; packs: number }[] = []
     for (const r of lines) {
       const index = r.line ?? orderLines.findIndex((l) => String(l.item) === String(r.item))
       const line = orderLines[index]
@@ -67,7 +68,7 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
           if (!r.expiresOn && !(num(s.shelfLifeDays) !== null)) throw new RestockError('expiryRequired', `${item.sku}: give the use-by date printed on what arrived.`)
         }
         const quantity = round(r.packs * ((num(item.packSize) ?? 1) || 1))
-        movements.push({
+        movements.push({ index, packs: r.packs, data: {
           item: supply,
           kind: 'received',
           quantity,
@@ -76,15 +77,30 @@ export async function receiveOrder(payload: Payload, orderID: ID, lines: Receive
           expiresOn: r.expiresOn || undefined,
           reference: [order.number, order.orderReference].filter(Boolean).join(' / '),
           reason: `Received on ${order.number} (${r.packs} × ${item.sku})`,
-        })
+        } })
         stock = { item: supply, quantity, unit: String(s.unit) }
       }
       result.received.push({ sku: String(item.sku), packs: r.packs, stock })
     }
     // Through Kitting's own movements: its access check (for a signed-in person), lots and alerts apply.
     // A copy: the database adapter converts what it writes in place.
-    await claim(payload, o.orders, order, req, { lines: structuredClone(orderLines) })
-    for (const data of movements) await payload.create({ collection: kitting!.movements as CollectionSlug, data: data as never, ...sys, req })
+    const claimedAgain = await claim(payload, o.orders, order, req, { lines: structuredClone(orderLines) })
+    const added = [...before]
+    try {
+      for (const m of movements) {
+        await payload.create({ collection: kitting!.movements as CollectionSlug, data: m.data as never, ...sys, req })
+        added[m.index]! += m.packs
+      }
+    } catch (error) {
+      // Without a transaction, put the counts back to what was really added, so the order matches the stock and the
+      // rest can be received again. A transaction undoes everything by itself.
+      // Payload may leave a pending `transactionID` that resolves to nothing when the database has no transactions.
+      if (!(await req.transactionID) && claimedAgain) {
+        const lines = structuredClone(orderLines.map((l, i) => ({ ...l, receivedPacks: added[i] })))
+        await claim(payload, o.orders, { ...order, updatedAt: claimedAgain }, req, { lines }).catch(() => undefined)
+      }
+      throw error
+    }
     const done = orderLines.every((l) => l.receivedPacks >= (num(l.packs) ?? 0))
     result.status = done ? 'received' : 'partly-received'
     const by = userID(o, req)
